@@ -1,35 +1,5 @@
-FROM ubuntu:22.04
-ENV DEBIAN_FRONTEND=noninteractive
+FROM openorbisofficial/toolchain:v0.5.4
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang lld make git wget ca-certificates python3 curl xxd \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
-
-# OpenOrbis PS4 Toolchain — prebuilt release (binaries + headers + libs)
-RUN set -e; \
-    for URL in \
-      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz \
-      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/OpenOrbis-PS4-Toolchain.tar.gz \
-      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain.tar.gz \
-      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest/download/toolchain-llvm-18.tar.gz ; \
-    do \
-      echo "trying $URL" ; \
-      if wget -q -O /tmp/orbis.tar.gz "$URL"; then \
-        if tar -tzf /tmp/orbis.tar.gz >/dev/null 2>&1; then \
-          echo "downloaded: $URL" ; break ; \
-        fi ; \
-      fi ; \
-    done ; \
-    mkdir -p /opt/orbis ; \
-    tar -xzf /tmp/orbis.tar.gz -C /opt/orbis --strip-components=1 ; \
-    rm /tmp/orbis.tar.gz ; \
-    chmod +x /opt/orbis/bin/linux/* ; \
-    ls /opt/orbis/bin/linux/PkgTool.Core ; \
-    ls /opt/orbis/bin/linux/create-fself ; \
-    ls /opt/orbis/include/sys/types.h
-
-ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
 
 # ─────────────────────────────────────── main.cpp
