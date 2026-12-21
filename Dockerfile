@@ -6,27 +6,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 libicu70 \
     && rm -rf /var/lib/apt/lists/*
 
-# OpenOrbis PS4 Toolchain — release v0.5.4, extract and auto-locate layout
+# .NET runtime (PkgTool.Core is a .NET app)
+RUN wget -q https://dot.net/v1/dotnet-install.sh -O /tmp/di.sh && \
+    chmod +x /tmp/di.sh && \
+    /tmp/di.sh --channel 8.0 --runtime dotnet --install-dir /usr/share/dotnet && \
+    ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet && \
+    rm /tmp/di.sh
+
+# OpenOrbis toolchain v0.5.4
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
     mkdir -p /tmp/orbis_extract; \
     tar -xzf /tmp/orbis.tar.gz -C /tmp/orbis_extract; \
-    echo "=== dirs ==="; \
-    find /tmp/orbis_extract -maxdepth 4 -type d | sort | head -80; \
-    echo "=== binaries ==="; \
-    find /tmp/orbis_extract \( -name PkgTool.Core -o -name create-fself -o -name create-gp4 \) -print; \
-    echo "=== link.x / crt1.o ==="; \
-    find /tmp/orbis_extract \( -name link.x -o -name crt1.o \) -print; \
     ORBIS_ROOT=$(find /tmp/orbis_extract -path '*/include/orbis/libkernel.h' | head -1 | xargs -r dirname | xargs -r dirname | xargs -r dirname); \
     echo "ORBIS_ROOT=$ORBIS_ROOT"; \
     mkdir -p /opt/orbis; \
     cp -a "$ORBIS_ROOT"/. /opt/orbis/; \
-    find /opt/orbis \( -name PkgTool.Core -o -name create-fself -o -name create-gp4 \) -exec chmod +x {} +; \
-    echo "=== /opt/orbis top ==="; \
-    ls -la /opt/orbis; \
-    echo "=== libs ==="; \
-    ls /opt/orbis/lib | head -80; \
+    echo "=== bin top ==="; ls -la /opt/orbis/bin/ 2>/dev/null || true; \
+    echo "=== bin/linux ==="; ls -la /opt/orbis/bin/linux/ 2>/dev/null || true; \
+    echo "=== PkgTool files ==="; find /opt/orbis -name 'PkgTool*' -type f 2>/dev/null || true; \
+    echo "=== create-* ==="; find /opt/orbis -name 'create-*' -type f 2>/dev/null || true; \
     rm -rf /tmp/orbis_extract /tmp/orbis.tar.gz
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
@@ -36,15 +36,12 @@ WORKDIR /app
 RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
-#include <orbis/SystemService.h>
 
 #include <sys/socket.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/time.h>
 #include <netinet/in.h>
-#include <net/if.h>
-#include <arpa/inet.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -64,7 +61,7 @@ RUN cat > main.cpp << 'CPP_EOF'
 
 static int         g_srv = -1;
 static std::string g_mode = "idle";
-static char        g_ip[64] = "0.0.0.0";
+static char        g_ip[64] = "PS4-IP";
 
 static void logf(const char* fmt, ...) {
     FILE* f = fopen(LOG_FILE, "a");
@@ -273,51 +270,32 @@ static bool start_server() {
     return true;
 }
 
-static void detect_ip() {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0) return;
-    for (const char* iface : {"eth0", "wlan0"}) {
-        ifreq ifr{}; strncpy(ifr.ifr_name, iface, IFNAMSIZ-1);
-        if (ioctl(s, SIOCGIFADDR, &ifr) == 0) {
-            sockaddr_in* a = (sockaddr_in*)&ifr.ifr_addr;
-            strncpy(g_ip, inet_ntoa(a->sin_addr), sizeof(g_ip)-1);
-            break;
-        }
-    }
-    close(s);
-}
-
 int main() {
     mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
-    logf("=== start ===");
-    detect_ip();
-    logf("ip=%s", g_ip);
+    logf("=== photo_bridge start ===");
+    logf("OPEN IN BROWSER: http://<YOUR_PS4_IP>:%d/", HTTP_PORT);
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
     int pad = scePadOpen(-1, 0, 0, nullptr);
-    char url[80];
-    snprintf(url, sizeof(url), "http://%s:%d/", g_ip, HTTP_PORT);
-    logf("URL: %s", url);
+    logf("pad=%d", pad);
 
     bool run = true;
     while (run) {
         fd_set fs; FD_ZERO(&fs); FD_SET(g_srv, &fs);
-        timeval tv{0,100000};
-        if (select(g_srv+1, &fs, nullptr, nullptr, &tv) > 0 &&
-            FD_ISSET(g_srv, &fs)) {
-            sockaddr_in ca; socklen_t cl=sizeof(ca);
-            int c = accept(g_srv,(sockaddr*)&ca,&cl);
+        timeval tv{0, 100000};
+        if (select(g_srv+1, &fs, nullptr, nullptr, &tv) > 0 && FD_ISSET(g_srv, &fs)) {
+            sockaddr_in ca; socklen_t cl = sizeof(ca);
+            int c = accept(g_srv, (sockaddr*)&ca, &cl);
             if (c >= 0) handle(c);
         }
         if (pad >= 0) {
-            ScePadData pd{};
-            if (scePadReadState(pad,&pd) == 0) {
-                if (pd.buttons & SCE_PAD_BUTTON_CROSS)    { if (g_mode!="recv") { g_mode="recv"; logf("mode->recv"); } }
-                else if (pd.buttons & SCE_PAD_BUTTON_CIRCLE) { if (g_mode!="send") { g_mode="send"; logf("mode->send"); } }
-                else if (pd.buttons & SCE_PAD_BUTTON_SQUARE) { sceSystemServiceLaunchWebBrowser(url); }
-                else if (pd.buttons & SCE_PAD_BUTTON_TRIANGLE) { run = false; }
-                usleep(150000);
+            OrbisPadData pd{};
+            if (scePadReadState(pad, &pd) == 0) {
+                if (pd.buttons & ORBIS_PAD_BUTTON_CROSS)    { g_mode = "recv"; logf("mode->recv"); }
+                else if (pd.buttons & ORBIS_PAD_BUTTON_CIRCLE) { g_mode = "send"; logf("mode->send"); }
+                else if (pd.buttons & ORBIS_PAD_BUTTON_TRIANGLE) { run = false; }
+                sceKernelUsleep(150000);
             }
         }
     }
@@ -335,27 +313,36 @@ VERSION    := 1.00
 TITLE_ID   := BREW00091
 CONTENT_ID := IV0000-BREW00091_00-PHOTOBRIDGE0001
 
-LIBS := -lc -lkernel -lScePad -lSceSystemService -lc++ -lc++abi
+LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
-
-ASSETS :=
-LIBMODULES :=
 
 TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
 PROJDIR   := $(notdir $(CURDIR))
 INTDIR    := $(PROJDIR)/x64/Debug
 
-PKGTOOL := $(shell find $(TOOLCHAIN) -name PkgTool.Core | head -1)
-FSELF   := $(shell find $(TOOLCHAIN) -name create-fself | head -1)
-GP4     := $(shell find $(TOOLCHAIN) -name create-gp4 | head -1)
-LINKX   := $(shell find $(TOOLCHAIN) -name link.x | head -1)
-CRT1    := $(shell find $(TOOLCHAIN) -name crt1.o | head -1)
-
 OBJS := $(INTDIR)/main.o
+
+LINUXBIN := $(TOOLCHAIN)/bin/linux
+PKGTOOL_DLL := $(shell find $(TOOLCHAIN) -name 'PkgTool.Core.dll' 2>/dev/null | head -1)
+PKGTOOL_BIN := $(shell find $(LINUXBIN) -name 'PkgTool.Core' 2>/dev/null | head -1)
+ifeq ($(PKGTOOL_DLL),)
+  PKGTOOL := $(PKGTOOL_BIN)
+else
+  PKGTOOL := dotnet $(PKGTOOL_DLL)
+endif
+
+FSELF := $(shell find $(LINUXBIN) -name 'create-fself' 2>/dev/null | head -1)
+GP4   := $(shell find $(LINUXBIN) -name 'create-gp4' 2>/dev/null | head -1)
+LINKX := $(shell find $(TOOLCHAIN) -name 'link.x' 2>/dev/null | head -1)
+CRT1  := $(shell find $(TOOLCHAIN) -name 'crt1.o' 2>/dev/null | head -1)
 
 CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS) \
           -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
-CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 -fno-exceptions -fno-rtti
+CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
+            -fno-exceptions -fno-rtti \
+            -D_LIBCPP_HAS_NO_THREADS \
+            -D_LIBCPP_HAS_NO_EXCEPTIONS \
+            -D_LIBCPP_HAS_NO_RTTI
 LDFLAGS := -m elf_x86_64 -pie --script $(LINKX) --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib $(LIBS) $(CRT1)
 
@@ -370,7 +357,7 @@ all: $(CONTENT_ID).pkg
 $(CONTENT_ID).pkg: pkg.gp4
 >$(PKGTOOL) pkg_build $< .
 
-pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $(LIBMODULES) $(ASSETS)
+pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png
 >$(GP4) -out $@ --content-id=$(CONTENT_ID) --files "$^"
 
 sce_sys/param.sfo: Makefile
@@ -395,6 +382,8 @@ $(INTDIR)/main.o: main.cpp
 MK_EOF
 
 RUN mkdir -p sce_sys/about && \
+    wget -q -O sce_sys/about/right.sprx \
+      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/raw/main/samples/hello_world/sce_sys/about/right.sprx || \
     printf '\x00\x00\x00\x00' > sce_sys/about/right.sprx && \
     python3 -c "import base64; open('sce_sys/icon0.png','wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))"
 
