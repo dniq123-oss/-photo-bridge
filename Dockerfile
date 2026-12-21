@@ -1,5 +1,35 @@
-FROM openorbisofficial/toolchain:v0.5.4
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang lld make git wget ca-certificates python3 curl xxd \
+    libssl3 libicu70 \
+    && rm -rf /var/lib/apt/lists/*
+
+# OpenOrbis PS4 Toolchain — release v0.5.4, extract and auto-locate layout
+RUN set -eux; \
+    wget -q -O /tmp/orbis.tar.gz \
+      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
+    mkdir -p /tmp/orbis_extract; \
+    tar -xzf /tmp/orbis.tar.gz -C /tmp/orbis_extract; \
+    echo "=== dirs ==="; \
+    find /tmp/orbis_extract -maxdepth 4 -type d | sort | head -80; \
+    echo "=== binaries ==="; \
+    find /tmp/orbis_extract \( -name PkgTool.Core -o -name create-fself -o -name create-gp4 \) -print; \
+    echo "=== link.x / crt1.o ==="; \
+    find /tmp/orbis_extract \( -name link.x -o -name crt1.o \) -print; \
+    ORBIS_ROOT=$(find /tmp/orbis_extract -path '*/include/orbis/libkernel.h' | head -1 | xargs -r dirname | xargs -r dirname | xargs -r dirname); \
+    echo "ORBIS_ROOT=$ORBIS_ROOT"; \
+    mkdir -p /opt/orbis; \
+    cp -a "$ORBIS_ROOT"/. /opt/orbis/; \
+    find /opt/orbis \( -name PkgTool.Core -o -name create-fself -o -name create-gp4 \) -exec chmod +x {} +; \
+    echo "=== /opt/orbis top ==="; \
+    ls -la /opt/orbis; \
+    echo "=== libs ==="; \
+    ls /opt/orbis/lib | head -80; \
+    rm -rf /tmp/orbis_extract /tmp/orbis.tar.gz
+
+ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
 
 # ─────────────────────────────────────── main.cpp
@@ -7,7 +37,6 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
 #include <orbis/SystemService.h>
-#include <orbis/Net.h>
 
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -266,7 +295,7 @@ int main() {
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
-    int pad = scePadOpen(-1, 0, 0);
+    int pad = scePadOpen(-1, 0, 0, nullptr);
     char url[80];
     snprintf(url, sizeof(url), "http://%s:%d/", g_ip, HTTP_PORT);
     logf("URL: %s", url);
@@ -283,7 +312,7 @@ int main() {
         }
         if (pad >= 0) {
             ScePadData pd{};
-            if (scePadReadState(pad,&pd) > 0) {
+            if (scePadReadState(pad,&pd) == 0) {
                 if (pd.buttons & SCE_PAD_BUTTON_CROSS)    { if (g_mode!="recv") { g_mode="recv"; logf("mode->recv"); } }
                 else if (pd.buttons & SCE_PAD_BUTTON_CIRCLE) { if (g_mode!="send") { g_mode="send"; logf("mode->send"); } }
                 else if (pd.buttons & SCE_PAD_BUTTON_SQUARE) { sceSystemServiceLaunchWebBrowser(url); }
@@ -300,12 +329,13 @@ CPP_EOF
 
 # ─────────────────────────────────────── Makefile
 RUN cat > Makefile << 'MK_EOF'
+.RECIPEPREFIX = >
 TITLE      := Photo Bridge
 VERSION    := 1.00
 TITLE_ID   := BREW00091
 CONTENT_ID := IV0000-BREW00091_00-PHOTOBRIDGE0001
 
-LIBS := -lc -lkernel -lPad -lSystemService -lNet
+LIBS := -lc -lkernel -lScePad -lSceSystemService -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
 
 ASSETS :=
@@ -315,66 +345,61 @@ TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
 PROJDIR   := $(notdir $(CURDIR))
 INTDIR    := $(PROJDIR)/x64/Debug
 
+PKGTOOL := $(shell find $(TOOLCHAIN) -name PkgTool.Core | head -1)
+FSELF   := $(shell find $(TOOLCHAIN) -name create-fself | head -1)
+GP4     := $(shell find $(TOOLCHAIN) -name create-gp4 | head -1)
+LINKX   := $(shell find $(TOOLCHAIN) -name link.x | head -1)
+CRT1    := $(shell find $(TOOLCHAIN) -name crt1.o | head -1)
+
 OBJS := $(INTDIR)/main.o
 
 CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS) \
           -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
 CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 -fno-exceptions -fno-rtti
-LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
-           -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
+LDFLAGS := -m elf_x86_64 -pie --script $(LINKX) --eh-frame-hdr \
+           -L$(TOOLCHAIN)/lib $(LIBS) $(CRT1)
 
 _unused := $(shell mkdir -p $(INTDIR))
 
-UNAME_S := $(shell uname -s)
-ifeq ($(UNAME_S),Linux)
-  CC := clang
-  CCX := clang++
-  LD := ld.lld
-  CDIR := linux
-endif
+CC := clang
+CCX := clang++
+LD := ld.lld
 
 all: $(CONTENT_ID).pkg
 
 $(CONTENT_ID).pkg: pkg.gp4
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core pkg_build $< .
+>$(PKGTOOL) pkg_build $< .
 
 pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $(LIBMODULES) $(ASSETS)
-	$(TOOLCHAIN)/bin/$(CDIR)/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "$^"
+>$(GP4) -out $@ --content-id=$(CONTENT_ID) --files "$^"
 
 sce_sys/param.sfo: Makefile
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_new $@
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ APP_TYPE --type Integer --maxsize 4 --value 1
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 0
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gd'
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 0
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ TITLE --type Utf8 --maxsize 128 --value '$(TITLE)'
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)'
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ VERSION --type Utf8 --maxsize 8 --value '$(VERSION)'
+>$(PKGTOOL) sfo_new $@
+>$(PKGTOOL) sfo_setentry $@ APP_TYPE --type Integer --maxsize 4 --value 1
+>$(PKGTOOL) sfo_setentry $@ APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
+>$(PKGTOOL) sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 0
+>$(PKGTOOL) sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+>$(PKGTOOL) sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'
+>$(PKGTOOL) sfo_setentry $@ DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+>$(PKGTOOL) sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 0
+>$(PKGTOOL) sfo_setentry $@ TITLE --type Utf8 --maxsize 128 --value '$(TITLE)'
+>$(PKGTOOL) sfo_setentry $@ TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)'
+>$(PKGTOOL) sfo_setentry $@ VERSION --type Utf8 --maxsize 8 --value '$(VERSION)'
 
 eboot.bin: $(OBJS)
-	$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
-	$(TOOLCHAIN)/bin/$(CDIR)/create-fself \
-	    -in=$(INTDIR)/$(PROJDIR).elf \
-	    -out=$(INTDIR)/$(PROJDIR).oelf \
-	    --eboot "eboot.bin" \
-	    --paid 0x3800000000000011
+>$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
+>$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
 
 $(INTDIR)/main.o: main.cpp
-	$(CCX) $(CXXFLAGS) -o $@ $<
+>$(CCX) $(CXXFLAGS) -o $@ $<
 MK_EOF
 
-# ─────────────────────────────────────── sce_sys assets
 RUN mkdir -p sce_sys/about && \
     printf '\x00\x00\x00\x00' > sce_sys/about/right.sprx && \
     python3 -c "import base64; open('sce_sys/icon0.png','wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))"
 
-# ─────────────────────────────────────── build
 RUN make -j
 
-# ─────────────────────────────────────── server.py
 RUN cat > server.py << 'PY_EOF'
 import http.server, socketserver, os, urllib.parse
 
