@@ -6,31 +6,37 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 libicu70 \
     && rm -rf /var/lib/apt/lists/*
 
-# .NET runtime (PkgTool.Core is a .NET app)
-RUN wget -q https://dot.net/v1/dotnet-install.sh -O /tmp/di.sh && \
-    chmod +x /tmp/di.sh && \
-    /tmp/di.sh --channel 8.0 --runtime dotnet --install-dir /usr/share/dotnet && \
-    ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet && \
-    rm /tmp/di.sh
-
-# OpenOrbis toolchain v0.5.4
+# OpenOrbis PS4 Toolchain v0.5.4
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
     mkdir -p /tmp/orbis_extract; \
     tar -xzf /tmp/orbis.tar.gz -C /tmp/orbis_extract; \
     ORBIS_ROOT=$(find /tmp/orbis_extract -path '*/include/orbis/libkernel.h' | head -1 | xargs -r dirname | xargs -r dirname | xargs -r dirname); \
-    echo "ORBIS_ROOT=$ORBIS_ROOT"; \
     mkdir -p /opt/orbis; \
     cp -a "$ORBIS_ROOT"/. /opt/orbis/; \
-    echo "=== bin top ==="; ls -la /opt/orbis/bin/ 2>/dev/null || true; \
-    echo "=== bin/linux ==="; ls -la /opt/orbis/bin/linux/ 2>/dev/null || true; \
-    echo "=== PkgTool files ==="; find /opt/orbis -name 'PkgTool*' -type f 2>/dev/null || true; \
-    echo "=== create-* ==="; find /opt/orbis -name 'create-*' -type f 2>/dev/null || true; \
+    chmod +x /opt/orbis/bin/linux/*; \
+    ls -la /opt/orbis/bin/linux/; \
     rm -rf /tmp/orbis_extract /tmp/orbis.tar.gz
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
+
+# ─────────────────────────────────────── compat.h
+RUN cat > compat.h << 'H_EOF'
+#pragma once
+#include <sys/time.h>
+#include <errno.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+int nanosleep(const struct timespec* req, struct timespec* rem);
+unsigned int sleep(unsigned int seconds);
+int usleep(unsigned int usec);
+#ifdef __cplusplus
+}
+#endif
+H_EOF
 
 # ─────────────────────────────────────── main.cpp
 RUN cat > main.cpp << 'CPP_EOF'
@@ -61,7 +67,6 @@ RUN cat > main.cpp << 'CPP_EOF'
 
 static int         g_srv = -1;
 static std::string g_mode = "idle";
-static char        g_ip[64] = "PS4-IP";
 
 static void logf(const char* fmt, ...) {
     FILE* f = fopen(LOG_FILE, "a");
@@ -322,27 +327,18 @@ INTDIR    := $(PROJDIR)/x64/Debug
 
 OBJS := $(INTDIR)/main.o
 
-LINUXBIN := $(TOOLCHAIN)/bin/linux
-PKGTOOL_DLL := $(shell find $(TOOLCHAIN) -name 'PkgTool.Core.dll' 2>/dev/null | head -1)
-PKGTOOL_BIN := $(shell find $(LINUXBIN) -name 'PkgTool.Core' 2>/dev/null | head -1)
-ifeq ($(PKGTOOL_DLL),)
-  PKGTOOL := $(PKGTOOL_BIN)
-else
-  PKGTOOL := dotnet $(PKGTOOL_DLL)
-endif
-
-FSELF := $(shell find $(LINUXBIN) -name 'create-fself' 2>/dev/null | head -1)
-GP4   := $(shell find $(LINUXBIN) -name 'create-gp4' 2>/dev/null | head -1)
-LINKX := $(shell find $(TOOLCHAIN) -name 'link.x' 2>/dev/null | head -1)
-CRT1  := $(shell find $(TOOLCHAIN) -name 'crt1.o' 2>/dev/null | head -1)
+BIN     := $(TOOLCHAIN)/bin/linux
+PKGTOOL := $(BIN)/PkgTool.Core
+FSELF   := $(BIN)/create-fself
+GP4     := $(BIN)/create-gp4
+LINKX   := $(TOOLCHAIN)/link.x
+CRT1    := $(TOOLCHAIN)/lib/crt1.o
 
 CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS) \
           -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
 CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
             -fno-exceptions -fno-rtti \
-            -D_LIBCPP_HAS_NO_THREADS \
-            -D_LIBCPP_HAS_NO_EXCEPTIONS \
-            -D_LIBCPP_HAS_NO_RTTI
+            -include /app/compat.h
 LDFLAGS := -m elf_x86_64 -pie --script $(LINKX) --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib $(LIBS) $(CRT1)
 
@@ -381,14 +377,17 @@ $(INTDIR)/main.o: main.cpp
 >$(CCX) $(CXXFLAGS) -o $@ $<
 MK_EOF
 
+# ─────────────────────────────────────── sce_sys assets
 RUN mkdir -p sce_sys/about && \
     wget -q -O sce_sys/about/right.sprx \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/raw/main/samples/hello_world/sce_sys/about/right.sprx || \
-    printf '\x00\x00\x00\x00' > sce_sys/about/right.sprx && \
+    printf '\x00\x00\x00\x00' > sce_sys/about/right.sprx; \
     python3 -c "import base64; open('sce_sys/icon0.png','wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))"
 
+# ─────────────────────────────────────── build
 RUN make -j
 
+# ─────────────────────────────────────── server.py
 RUN cat > server.py << 'PY_EOF'
 import http.server, socketserver, os, urllib.parse
 
