@@ -3,10 +3,31 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang lld make git wget ca-certificates python3 curl xxd \
+    libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
-# OpenOrbis toolchain (release binaries — repo itself only has sources)
-RUN git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git /opt/orbis
+# OpenOrbis PS4 Toolchain — prebuilt release (binaries + headers + libs)
+RUN set -e; \
+    for URL in \
+      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz \
+      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/OpenOrbis-PS4-Toolchain.tar.gz \
+      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain.tar.gz \
+      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest/download/toolchain-llvm-18.tar.gz ; \
+    do \
+      echo "trying $URL" ; \
+      if wget -q -O /tmp/orbis.tar.gz "$URL"; then \
+        if tar -tzf /tmp/orbis.tar.gz >/dev/null 2>&1; then \
+          echo "downloaded: $URL" ; break ; \
+        fi ; \
+      fi ; \
+    done ; \
+    mkdir -p /opt/orbis ; \
+    tar -xzf /tmp/orbis.tar.gz -C /opt/orbis --strip-components=1 ; \
+    rm /tmp/orbis.tar.gz ; \
+    chmod +x /opt/orbis/bin/linux/* ; \
+    ls /opt/orbis/bin/linux/PkgTool.Core ; \
+    ls /opt/orbis/bin/linux/create-fself ; \
+    ls /opt/orbis/include/sys/types.h
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
@@ -270,17 +291,15 @@ static void detect_ip() {
 int main() {
     mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
     logf("=== start ===");
-    sceNetInit(0x100000, 0x80, 0x100, 0x80, 0x100, "photo_bridge");
     detect_ip();
     logf("ip=%s", g_ip);
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
-    int pad = scePadOpen(SCE_USER_SERVICE_USER_ID_SYSTEM, 0, 0);
+    int pad = scePadOpen(-1, 0, 0);
     char url[80];
     snprintf(url, sizeof(url), "http://%s:%d/", g_ip, HTTP_PORT);
     logf("URL: %s", url);
-    sceKernelSendNotificationRequest(0, url, sizeof(url), 0);
 
     bool run = true;
     while (run) {
@@ -309,14 +328,14 @@ int main() {
 }
 CPP_EOF
 
-# ─────────────────────────────────────── Makefile (OpenOrbis uses Make, not CMake)
+# ─────────────────────────────────────── Makefile
 RUN cat > Makefile << 'MK_EOF'
 TITLE      := Photo Bridge
 VERSION    := 1.00
 TITLE_ID   := BREW00091
 CONTENT_ID := IV0000-BREW00091_00-PHOTOBRIDGE0001
 
-LIBS := -lc -lkernel -lPad -lSystemService -lNet -lSysUtil
+LIBS := -lc -lkernel -lPad -lSystemService -lNet
 EXTRAFLAGS := -std=c++20
 
 ASSETS :=
@@ -347,7 +366,7 @@ endif
 all: $(CONTENT_ID).pkg
 
 $(CONTENT_ID).pkg: pkg.gp4
-	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core pkg_build $< . 
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core pkg_build $< .
 
 pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $(LIBMODULES) $(ASSETS)
 	$(TOOLCHAIN)/bin/$(CDIR)/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "$^"
@@ -375,9 +394,6 @@ eboot.bin: $(OBJS)
 
 $(INTDIR)/main.o: main.cpp
 	$(CCX) $(CXXFLAGS) -o $@ $<
-
-clean:
-	rm -f $(CONTENT_ID).pkg pkg.gp4 eboot.bin $(INTDIR)/*.o $(INTDIR)/*.elf $(INTDIR)/*.oelf
 MK_EOF
 
 # ─────────────────────────────────────── sce_sys assets
