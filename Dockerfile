@@ -2,13 +2,11 @@ FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake git wget ca-certificates python3 curl \
+    clang lld make git wget ca-certificates python3 curl xxd \
     && rm -rf /var/lib/apt/lists/*
 
-# OpenOrbis PS4 toolchain
-RUN git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git /opt/orbis \
-    && ls /opt/orbis/bin >/dev/null \
-    && ls /opt/orbis/openorbis.cmake
+# OpenOrbis toolchain (release binaries — repo itself only has sources)
+RUN git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git /opt/orbis
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
@@ -18,7 +16,6 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
 #include <orbis/SystemService.h>
-#include <orbis/SysUtil.h>
 #include <orbis/Net.h>
 
 #include <sys/socket.h>
@@ -283,7 +280,7 @@ int main() {
     char url[80];
     snprintf(url, sizeof(url), "http://%s:%d/", g_ip, HTTP_PORT);
     logf("URL: %s", url);
-    sceSysUtilSendSystemNotificationWithText(0, url);
+    sceKernelSendNotificationRequest(0, url, sizeof(url), 0);
 
     bool run = true;
     while (run) {
@@ -312,28 +309,91 @@ int main() {
 }
 CPP_EOF
 
-# ─────────────────────────────────────── CMakeLists.txt
-RUN cat > CMakeLists.txt << 'CMAKE_EOF'
-cmake_minimum_required(VERSION 3.16)
-project(photo_bridge CXX)
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-add_executable(photo_bridge main.cpp)
-target_link_libraries(photo_bridge PRIVATE
-    SceLibKernel ScePad SceSystemService SceSysUtil SceNet)
-add_custom_command(TARGET photo_bridge POST_BUILD
-    COMMAND ${OO_PS4_TOOLCHAIN}/bin/create-fself
-        -in=${CMAKE_CURRENT_BINARY_DIR}/photo_bridge.elf
-        -out=${CMAKE_CURRENT_BINARY_DIR}/eboot.bin
-    DEPENDS photo_bridge)
-CMAKE_EOF
+# ─────────────────────────────────────── Makefile (OpenOrbis uses Make, not CMake)
+RUN cat > Makefile << 'MK_EOF'
+TITLE      := Photo Bridge
+VERSION    := 1.00
+TITLE_ID   := BREW00091
+CONTENT_ID := IV0000-BREW00091_00-PHOTOBRIDGE0001
+
+LIBS := -lc -lkernel -lPad -lSystemService -lNet -lSysUtil
+EXTRAFLAGS := -std=c++20
+
+ASSETS :=
+LIBMODULES :=
+
+TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
+PROJDIR   := $(notdir $(CURDIR))
+INTDIR    := $(PROJDIR)/x64/Debug
+
+OBJS := $(INTDIR)/main.o
+
+CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS) \
+          -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
+CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 -fno-exceptions -fno-rtti
+LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
+           -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
+
+_unused := $(shell mkdir -p $(INTDIR))
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Linux)
+  CC := clang
+  CCX := clang++
+  LD := ld.lld
+  CDIR := linux
+endif
+
+all: $(CONTENT_ID).pkg
+
+$(CONTENT_ID).pkg: pkg.gp4
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core pkg_build $< . 
+
+pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $(LIBMODULES) $(ASSETS)
+	$(TOOLCHAIN)/bin/$(CDIR)/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "$^"
+
+sce_sys/param.sfo: Makefile
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_new $@
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ APP_TYPE --type Integer --maxsize 4 --value 1
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 0
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 0
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ TITLE --type Utf8 --maxsize 128 --value '$(TITLE)'
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)'
+	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_setentry $@ VERSION --type Utf8 --maxsize 8 --value '$(VERSION)'
+
+eboot.bin: $(OBJS)
+	$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
+	$(TOOLCHAIN)/bin/$(CDIR)/create-fself \
+	    -in=$(INTDIR)/$(PROJDIR).elf \
+	    -out=$(INTDIR)/$(PROJDIR).oelf \
+	    --eboot "eboot.bin" \
+	    --paid 0x3800000000000011
+
+$(INTDIR)/main.o: main.cpp
+	$(CCX) $(CXXFLAGS) -o $@ $<
+
+clean:
+	rm -f $(CONTENT_ID).pkg pkg.gp4 eboot.bin $(INTDIR)/*.o $(INTDIR)/*.elf $(INTDIR)/*.oelf
+MK_EOF
+
+# ─────────────────────────────────────── sce_sys assets
+RUN mkdir -p sce_sys/about && \
+    printf '\x00\x00\x00\x00' > sce_sys/about/right.sprx && \
+    python3 -c "import base64; open('sce_sys/icon0.png','wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))"
+
+# ─────────────────────────────────────── build
+RUN make -j
 
 # ─────────────────────────────────────── server.py
 RUN cat > server.py << 'PY_EOF'
 import http.server, socketserver, os, urllib.parse
 
 PORT = int(os.environ.get("PORT", "8080"))
-DIR = "/app/build"
+DIR = "/app"
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -377,19 +437,6 @@ socketserver.TCPServer.allow_reuse_address = True
 with socketserver.TCPServer(("0.0.0.0", PORT), H) as s:
     s.serve_forever()
 PY_EOF
-
-# ─────────────────────────────────────── build
-RUN cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=/opt/orbis/openorbis.cmake \
-    && cmake --build build -j
-
-# ─────────────────────────────────────── make pkg
-RUN cd build && \
-    ( /opt/orbis/bin/create-pkg --type fake --pkg-version 01.00 \
-        --title-id NXYX00001 \
-        --content-id IV0000-NXYX00001_00-PHOTOBRIDGE00001 \
-        --title "Photo Bridge" \
-        --eboot eboot.bin --out photo_bridge.pkg ) \
-    || echo "⚠️ create-pkg failed — shipping eboot.bin only"
 
 EXPOSE 8080
 CMD ["python3", "/app/server.py"]
