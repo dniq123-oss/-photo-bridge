@@ -323,7 +323,7 @@ RUN cat > Makefile << 'MK_EOF'
 TITLE      := Photo Bridge
 VERSION    := 1.00
 TITLE_ID   := BREW00091
-CONTENT_ID := IV0000-BREW00091_00-PHOTOBRIDGE0001
+CONTENT_ID := IV0000-BREW00091_00-PHOTOBRIDGE00001
 
 LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
