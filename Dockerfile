@@ -6,6 +6,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 libicu70 \
     && rm -rf /var/lib/apt/lists/*
 
+# PkgTool.Core needs libssl1.1 (Ubuntu 22.04 has libssl3 only) — pull from focal
+RUN echo "deb http://archive.ubuntu.com/ubuntu focal main" > /etc/apt/sources.list.d/focal.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends libssl1.1 && \
+    rm /etc/apt/sources.list.d/focal.list && \
+    rm -rf /var/lib/apt/lists/* && \
+    ldconfig
+
 # OpenOrbis PS4 Toolchain v0.5.4
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
@@ -16,7 +24,6 @@ RUN set -eux; \
     mkdir -p /opt/orbis; \
     cp -a "$ORBIS_ROOT"/. /opt/orbis/; \
     chmod +x /opt/orbis/bin/linux/*; \
-    ls -la /opt/orbis/bin/linux/; \
     rm -rf /tmp/orbis_extract /tmp/orbis.tar.gz
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
