@@ -9,7 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN ln -sf /usr/bin/ld64.lld-14 /usr/bin/ld64.lld || true
 RUN pip3 install lief
 
-# iOS SDK
 RUN set -eux; \
     curl -sSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip; \
     unzip -q /tmp/sdks.zip -d /tmp/sdkx; \
@@ -225,6 +224,13 @@ static IMP g_origIsSimulated = NULL;
 static BOOL my_isSimulated(id self, SEL _cmd) { return NO; }
 static IMP g_origIsProducedByAccessory = NULL;
 static BOOL my_isProducedByAccessory(id self, SEL _cmd) { return NO; }
+
+static IMP g_origCanOpenURL = NULL;
+static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
+    NSString *s = url.absoluteString.lowercaseString;
+    if ([s containsString:@"cydia"] || [s containsString:@"sileo"] || [s containsString:@"zbra"] || [s containsString:@"undecimus"]) return NO;
+    return ((BOOL(*)(id,SEL,NSURL*))g_origCanOpenURL)(self, _cmd, url);
+}
 
 @interface SnapXSettingsVC : UIViewController <PHPickerViewControllerDelegate, MKMapViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
@@ -472,6 +478,11 @@ static void applySwizzles(void) {
         Method m2 = class_getInstanceMethod(csi, sel_registerName("isProducedByAccessory"));
         if (m2) g_origIsProducedByAccessory = method_setImplementation(m2, (IMP)my_isProducedByAccessory);
     }
+    Class app = objc_getClass("UIApplication");
+    if (app) {
+        Method m = class_getInstanceMethod(app, sel_registerName("canOpenURL:"));
+        if (m) g_origCanOpenURL = method_setImplementation(m, (IMP)my_canOpenURL);
+    }
     Class nc = objc_getClass("NSNotificationCenter");
     if (nc) { Method m = class_getInstanceMethod(nc, sel_registerName("addObserver:selector:name:object:")); if (m) g_origAddObserver = method_setImplementation(m, (IMP)my_addObserver); }
     Class uiv = objc_getClass("UIImageView");
@@ -481,7 +492,7 @@ static void applySwizzles(void) {
     Class uir = objc_getClass("UIResponder");
     if (uir) { Method m = class_getInstanceMethod(uir, sel_registerName("motionEnded:withEvent:")); if (m) g_origMotionEnded = method_setImplementation(m, (IMP)my_motionEnded); }
 
-    // خفيف: نمر على كلاسات Snapchat فقط (SC*) بدل كل الكلاسات
+    // كشف الجليبريك / التلاعب - كلاسات Snapchat فقط
     int count = objc_getClassList(NULL, 0);
     if (count <= 0) return;
     Class *classes = (Class*)malloc(sizeof(Class) * count);
@@ -497,12 +508,21 @@ static void applySwizzles(void) {
             const char *sn = sel_getName(method_getName(ms[j]));
             if (!sn) continue;
             BOOL kill = NO;
+            BOOL forceNo = NO;
             if (containsCI(sn, "typing") && (containsCI(sn, "send") || containsCI(sn, "notif") || containsCI(sn, "post"))) kill = YES;
             if (containsCI(sn, "screenshot") && (containsCI(sn, "send") || containsCI(sn, "notif"))) kill = YES;
             if ((containsCI(sn, "save") || containsCI(sn, "saved")) && (containsCI(sn, "notif") || containsCI(sn, "notify"))) kill = YES;
             if (containsCI(sn, "replay") && (containsCI(sn, "notif") || containsCI(sn, "send"))) kill = YES;
             if (containsCI(sn, "markAsViewed") || containsCI(sn, "markViewed")) kill = YES;
+            if (containsCI(sn, "jailbreak") || containsCI(sn, "jailbroken") ||
+                containsCI(sn, "tamper") || containsCI(sn, "isHooked") ||
+                containsCI(sn, "isModified") || containsCI(sn, "isCompromised") ||
+                containsCI(sn, "isRooted") || containsCI(sn, "integrity")) forceNo = YES;
             if (kill) method_setImplementation(ms[j], (IMP)noop0);
+            else if (forceNo) {
+                const char *rt = method_getTypeEncoding(ms[j]);
+                if (rt && (rt[0] == 'B' || rt[0] == 'c')) method_setImplementation(ms[j], (IMP)returnNO);
+            }
         }
         free(ms);
     }
@@ -510,7 +530,6 @@ static void applySwizzles(void) {
     logLine(@"SnapX swizzles applied");
 }
 
-// مؤجل 3 ثواني عشان ما يجمّد التطبيق وقت الإقلاع
 __attribute__((constructor))
 static void snapx_init(void) {
     loadLocPrefs();
@@ -523,7 +542,7 @@ static void snapx_init(void) {
 }
 M_EOF
 
-# ─────────────────────────────── build dylib (arm64 فقط)
+# ─────────────────────────────── build dylib (arm64)
 RUN set -eux; \
     clang -target arm64-apple-ios15.0 -isysroot /opt/sdk/iPhoneOS.sdk -fobjc-arc -fblocks -c Tweak.m -o Tweak.o; \
     LD=$(command -v ld64.lld || command -v ld64.lld-14); \
@@ -535,13 +554,10 @@ RUN set -eux; \
         -install_name @executable_path/SnapX.dylib -o SnapX.dylib Tweak.o; \
     file SnapX.dylib; ls -la SnapX.dylib
 
-# ─────────────────────────────── inject.py
+# ─────────────────────────────── inject.py — نفس bundle id الأصلي
 RUN cat > inject.py << 'PY_EOF'
 import sys, zipfile, shutil, os, plistlib, tempfile
 import lief
-
-NEW_BUNDLE = "com.nyx.snapx"
-NEW_NAME   = "SnapX"
 
 def find_app(tmp):
     for root, dirs, files in os.walk(tmp):
@@ -562,7 +578,7 @@ def find_binary(app_dir):
             return p
     return None
 
-def clone_ipa(ipa_in, dylib_path, ipa_out):
+def inject_ipa(ipa_in, dylib_path, ipa_out):
     tmp = tempfile.mkdtemp(prefix='snapx_')
     try:
         with zipfile.ZipFile(ipa_in, 'r') as z:
@@ -590,20 +606,17 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
         plist_path = os.path.join(app_dir, 'Info.plist')
         with open(plist_path, 'rb') as f:
             plist = plistlib.load(f)
-        plist['CFBundleIdentifier'] = NEW_BUNDLE
-        plist['CFBundleDisplayName'] = NEW_NAME
-        plist['CFBundleName'] = NEW_NAME
+        # لا نغيّر Bundle ID ولا الاسم — يبقى نفس السناب الأصلي
         plist['MinimumOSVersion'] = '15.0'
         plist['NSPhotoLibraryAddUsageDescription'] = 'SnapX saves media'
         plist['NSPhotoLibraryUsageDescription']    = 'SnapX saves media'
         plist['NSLocationWhenInUseUsageDescription'] = 'SnapX uses location'
         plist['NSLocationAlwaysUsageDescription']    = 'SnapX uses location'
-        plist['ITSAppUsesNonExemptEncryption'] = False
         plist.pop('UISupportedDevices', None)
         plist.pop('UIRequiredDeviceCapabilities', None)
         with open(plist_path, 'wb') as f:
             plistlib.dump(plist, f)
-        print(f'[+] bundle id -> {NEW_BUNDLE}')
+        print(f'[+] kept bundle id: {plist.get("CFBundleIdentifier")}')
 
         shutil.copy2(dylib_path, os.path.join(app_dir, 'SnapX.dylib'))
 
@@ -633,7 +646,7 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
         shutil.rmtree(tmp, ignore_errors=True)
 
 if __name__ == '__main__':
-    sys.exit(0 if clone_ipa(sys.argv[1], sys.argv[2], sys.argv[3]) else 1)
+    sys.exit(0 if inject_ipa(sys.argv[1], sys.argv[2], sys.argv[3]) else 1)
 PY_EOF
 
 # ─────────────────────────────── fetch.py
@@ -643,7 +656,7 @@ import os, sys, json, subprocess, urllib.request, zipfile, shutil
 OUT = "/app/out"
 DYLIB = "/app/SnapX.dylib"
 TMP = "/tmp/sc.ipa"
-OUT_IPA = os.path.join(OUT, "SnapX-Clone.ipa")
+OUT_IPA = os.path.join(OUT, "Snapchat-SnapX.ipa")
 os.makedirs(OUT, exist_ok=True)
 if os.path.exists(DYLIB):
     shutil.copy2(DYLIB, os.path.join(OUT, "SnapX.dylib"))
@@ -665,38 +678,11 @@ def dl(url):
     except: pass
     return False
 
-def archive_search():
-    print("[search] archive.org")
-    try:
-        q = "https://archive.org/advancedsearch.php?q=snapchat+ipa&fl[]=identifier&rows=15&output=json"
-        with urllib.request.urlopen(q, timeout=30) as r:
-            data = json.load(r)
-        ids = [d["identifier"] for d in data.get("response", {}).get("docs", [])]
-    except Exception as e:
-        print("[!] search failed:", e); return []
-    results = []
-    for ident in ids:
-        try:
-            meta = f"https://archive.org/metadata/{ident}"
-            with urllib.request.urlopen(meta, timeout=30) as r:
-                md = json.load(r)
-            for f in md.get("files", []):
-                name = f.get("name", "")
-                low = name.lower()
-                if low.endswith(".ipa") and "snapchat" in low:
-                    results.append(f"https://archive.org/download/{ident}/{name}")
-                    if len(results) >= 5: return results
-        except Exception:
-            continue
-    return results
-
 def do_inject(src):
     p = subprocess.run([sys.executable, "/app/inject.py", src, DYLIB, OUT_IPA])
     return p.returncode == 0 and os.path.exists(OUT_IPA)
 
 done = False
-
-# 1) إذا رفعت snapchat.ipa للـ repo استخدمه أول
 for local in ("/app/snapchat.ipa", "/app/Snapchat.ipa"):
     if os.path.isfile(local):
         print("[local]", local)
@@ -704,31 +690,19 @@ for local in ("/app/snapchat.ipa", "/app/Snapchat.ipa"):
             done = True
             break
 
-# 2) روابط جاهزة
 if not done:
-    direct_urls = [
+    for u in [
         "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa",
         "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa",
         "https://archive.org/download/snapchat-ipa/Snapchat.ipa",
-        "https://archive.org/download/ios-ipa-collection/Snapchat.ipa",
-    ]
-    for u in direct_urls:
-        if dl(u):
-            if do_inject(TMP):
-                done = True; break
-        if os.path.exists(TMP): os.remove(TMP)
-
-# 3) بحث archive.org
-if not done:
-    for u in archive_search():
+    ]:
         if dl(u):
             if do_inject(TMP):
                 done = True; break
         if os.path.exists(TMP): os.remove(TMP)
 
 if os.path.exists(TMP): os.remove(TMP)
-
-print("[+] SnapX-Clone.ipa ready" if done else "[!] NO_IPA_AVAILABLE")
+print("[+] Snapchat-SnapX.ipa ready" if done else "[!] NO_IPA_AVAILABLE")
 PY_EOF
 
 RUN python3 /app/fetch.py
@@ -748,7 +722,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 for f in sorted(os.listdir(d)):
                     if f.endswith((".ipa", ".dylib", ".zip")):
                         files.append((d, f))
-            body = "<html><body style='font-family:sans-serif;padding:20px;background:#111;color:#eee'><h1>SnapX Clone</h1>"
+            body = "<html><body style='font-family:sans-serif;padding:20px;background:#111;color:#eee'><h1>SnapX</h1>"
             for d, f in files:
                 sz = os.path.getsize(os.path.join(d, f)) // 1024
                 body += f'<p><a href="/dl?d={urllib.parse.quote(d)}&f={urllib.parse.quote(f)}" style="color:#0a84ff">{f}</a> — {sz} KB</p>'
