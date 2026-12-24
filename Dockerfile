@@ -33,6 +33,7 @@ RUN cat > Tweak.m << 'M_EOF'
 #import <string.h>
 #import <stdlib.h>
 #import <ctype.h>
+#import <dispatch/dispatch.h>
 
 static NSMutableSet *g_saved = nil;
 static NSURL *g_virtualCameraURL = nil;
@@ -41,15 +42,11 @@ static AVCaptureConnection *g_lastVideoConnection = nil;
 static AVCaptureVideoDataOutput *g_videoOutput = nil;
 static BOOL g_virtualCameraOn = NO;
 static BOOL g_virtualCameraFeeding = NO;
-static BOOL g_inited = NO;
 
 typedef NS_ENUM(NSInteger, LocMode) { LOC_OFF = 0, LOC_DENY = 1, LOC_FAKE = 2 };
 static LocMode g_locMode = LOC_OFF;
 static double g_lat = 0.0;
 static double g_lon = 0.0;
-
-static void saveImage(UIImage *img);
-static void saveVideo(NSURL *url);
 
 static NSString *docPath(NSString *name) {
     NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/SnapX"];
@@ -228,8 +225,6 @@ static IMP g_origIsSimulated = NULL;
 static BOOL my_isSimulated(id self, SEL _cmd) { return NO; }
 static IMP g_origIsProducedByAccessory = NULL;
 static BOOL my_isProducedByAccessory(id self, SEL _cmd) { return NO; }
-static IMP g_origTimerFire = NULL;
-static void my_timerFire(id self, SEL _cmd) {}
 
 @interface SnapXSettingsVC : UIViewController <PHPickerViewControllerDelegate, MKMapViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
@@ -416,11 +411,12 @@ static void my_timerFire(id self, SEL _cmd) {}
 
 static void showSettings(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        SnapXSettingsVC *vc = [SnapXSettingsVC new];
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
         UIViewController *root = [UIApplication sharedApplication].keyWindow.rootViewController;
         while (root.presentedViewController) root = root.presentedViewController;
-        if (root) [root presentViewController:nav animated:YES completion:nil];
+        if (!root) return;
+        SnapXSettingsVC *vc = [SnapXSettingsVC new];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        [root presentViewController:nav animated:YES completion:nil];
     });
 }
 
@@ -453,7 +449,6 @@ static void my_motionEnded(id self, SEL _cmd, UIEventSubtype subtype, UIEvent *e
 }
 
 static void applySwizzles(void) {
-    if (g_inited) return; g_inited = YES;
     if (!g_saved) g_saved = [NSMutableSet new];
     if (!g_origDidUpdate) g_origDidUpdate = [NSMutableDictionary new];
     if (!g_origDidUpdateLegacy) g_origDidUpdateLegacy = [NSMutableDictionary new];
@@ -486,21 +481,16 @@ static void applySwizzles(void) {
     Class uir = objc_getClass("UIResponder");
     if (uir) { Method m = class_getInstanceMethod(uir, sel_registerName("motionEnded:withEvent:")); if (m) g_origMotionEnded = method_setImplementation(m, (IMP)my_motionEnded); }
 
-    Class uis = objc_getClass("UIScreen");
-    if (uis) {
-        Method m = class_getInstanceMethod(uis, sel_registerName("isCaptured"));
-        if (m) method_setImplementation(m, (IMP)returnNO);
-    }
-    Class nst = objc_getClass("NSTimer");
-    if (nst) {
-        Method m = class_getInstanceMethod(nst, sel_registerName("fire"));
-        if (m) g_origTimerFire = method_setImplementation(m, (IMP)my_timerFire);
-    }
-
+    // خفيف: نمر على كلاسات Snapchat فقط (SC*) بدل كل الكلاسات
     int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
     Class *classes = (Class*)malloc(sizeof(Class) * count);
+    if (!classes) return;
     objc_getClassList(classes, count);
     for (int i = 0; i < count; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!cn) continue;
+        if (strncmp(cn, "SC", 2) != 0 && !containsCI(cn, "snap")) continue;
         unsigned int mc = 0;
         Method *ms = class_copyMethodList(classes[i], &mc);
         for (unsigned int j = 0; j < mc; j++) {
@@ -512,52 +502,40 @@ static void applySwizzles(void) {
             if ((containsCI(sn, "save") || containsCI(sn, "saved")) && (containsCI(sn, "notif") || containsCI(sn, "notify"))) kill = YES;
             if (containsCI(sn, "replay") && (containsCI(sn, "notif") || containsCI(sn, "send"))) kill = YES;
             if (containsCI(sn, "markAsViewed") || containsCI(sn, "markViewed")) kill = YES;
-            if (containsCI(sn, "maxVideoDuration") || containsCI(sn, "videoLengthLimit")) kill = YES;
             if (kill) method_setImplementation(ms[j], (IMP)noop0);
         }
         free(ms);
     }
     free(classes);
-    logLine(@"SnapX init");
+    logLine(@"SnapX swizzles applied");
 }
 
+// مؤجل 3 ثواني عشان ما يجمّد التطبيق وقت الإقلاع
 __attribute__((constructor))
 static void snapx_init(void) {
     loadLocPrefs();
-    NSString *p = docPath(@"vircam.mp4");
-    if ([[NSFileManager defaultManager] fileExistsAtPath:p])
-        g_virtualCameraURL = [NSURL fileURLWithPath:p];
-    else {
-        NSString *p2 = docPath(@"vircam.mov");
-        if ([[NSFileManager defaultManager] fileExistsAtPath:p2])
-            g_virtualCameraURL = [NSURL fileURLWithPath:p2];
-    }
-    applySwizzles();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try { applySwizzles(); } @catch (NSException *e) {}
+        }
+    });
 }
 M_EOF
 
-# ─────────────────────────────── build dylib (universal)
+# ─────────────────────────────── build dylib (arm64 فقط)
 RUN set -eux; \
-    clang -target arm64-apple-ios15.0 -isysroot /opt/sdk/iPhoneOS.sdk -fobjc-arc -fblocks -c Tweak.m -o Tweak_arm64.o; \
-    if clang -target arm64e-apple-ios15.0 -isysroot /opt/sdk/iPhoneOS.sdk -fobjc-arc -fblocks -c Tweak.m -o Tweak_arm64e.o 2>/dev/null; then HAS_E=1; else HAS_E=0; fi; \
+    clang -target arm64-apple-ios15.0 -isysroot /opt/sdk/iPhoneOS.sdk -fobjc-arc -fblocks -c Tweak.m -o Tweak.o; \
     LD=$(command -v ld64.lld || command -v ld64.lld-14); \
-    if [ "$HAS_E" = "1" ]; then \
-        $LD -arch arm64 -arch arm64e -platform_version ios 15.0 15.0 -dylib \
-            -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
-            -framework Foundation -framework UIKit -framework CoreLocation -framework MapKit \
-            -framework Photos -framework AVFoundation -framework PhotosUI \
-            -lobjc -lSystem -undefined dynamic_lookup \
-            -install_name @executable_path/SnapX.dylib -o SnapX.dylib Tweak_arm64.o Tweak_arm64e.o; \
-    else \
-        $LD -arch arm64 -platform_version ios 15.0 15.0 -dylib \
-            -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
-            -framework Foundation -framework UIKit -framework CoreLocation -framework MapKit \
-            -framework Photos -framework AVFoundation -framework PhotosUI \
-            -lobjc -lSystem -undefined dynamic_lookup \
-            -install_name @executable_path/SnapX.dylib -o SnapX.dylib Tweak_arm64.o; \
-    fi; file SnapX.dylib
+    $LD -arch arm64 -platform_version ios 15.0 15.0 -dylib \
+        -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
+        -framework Foundation -framework UIKit -framework CoreLocation -framework MapKit \
+        -framework Photos -framework AVFoundation -framework PhotosUI \
+        -lobjc -lSystem -undefined dynamic_lookup \
+        -install_name @executable_path/SnapX.dylib -o SnapX.dylib Tweak.o; \
+    file SnapX.dylib; ls -la SnapX.dylib
 
-# ─────────────────────────────── inject.py (تنظيف كامل)
+# ─────────────────────────────── inject.py
 RUN cat > inject.py << 'PY_EOF'
 import sys, zipfile, shutil, os, plistlib, tempfile
 import lief
@@ -590,7 +568,6 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
         with zipfile.ZipFile(ipa_in, 'r') as z:
             z.extractall(tmp)
 
-        # 1) تنظيف كامل: توقيعات، إضافات، ملحقات، metadata
         for root, dirs, files in os.walk(tmp):
             for f in list(files):
                 if f in ('iTunesMetadata.plist', 'embedded.mobileprovision'):
@@ -598,20 +575,18 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
                     except: pass
             for d in list(dirs):
                 if d in ('SC_Info', '_CodeSignature', 'Watch', 'WatchKit', 'PlugIns',
-                         'Extensions', 'AppClips', 'SharedFrameworks'):
+                         'Extensions', 'AppClips'):
                     shutil.rmtree(os.path.join(root, d), ignore_errors=True)
 
         app_dir = find_app(tmp)
         if not app_dir:
             raise RuntimeError('No .app bundle')
 
-        # 2) حذف أي extensions داخل التطبيق
         for root, dirs, files in os.walk(app_dir):
             for d in list(dirs):
                 if d.endswith('.appex') or (d.endswith('.app') and os.path.join(root, d) != app_dir):
                     shutil.rmtree(os.path.join(root, d), ignore_errors=True)
 
-        # 3) تعديل Info.plist
         plist_path = os.path.join(app_dir, 'Info.plist')
         with open(plist_path, 'rb') as f:
             plist = plistlib.load(f)
@@ -630,29 +605,20 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
             plistlib.dump(plist, f)
         print(f'[+] bundle id -> {NEW_BUNDLE}')
 
-        # 4) نسخ dylib
         shutil.copy2(dylib_path, os.path.join(app_dir, 'SnapX.dylib'))
 
-        # 5) إزالة التوقيع القديم + حقن الـ dylib
         main_bin = find_binary(app_dir)
         binary = lief.parse(main_bin)
         if binary is None:
             raise RuntimeError('lief parse failed')
-        try:
-            binary.remove_signature()
-            print('[+] old signature removed')
-        except Exception as e:
-            print(f'[!] remove_signature: {e}')
         binary.add_library('@executable_path/SnapX.dylib')
         binary.write(main_bin)
         print('[+] dylib injected')
 
-        # 6) حذف أي _CodeSignature متبقي
         for root, dirs, files in os.walk(app_dir):
             if '_CodeSignature' in dirs:
                 shutil.rmtree(os.path.join(root, '_CodeSignature'), ignore_errors=True)
 
-        # 7) ضغط IPA
         with zipfile.ZipFile(ipa_out, 'w', zipfile.ZIP_DEFLATED) as z:
             for root, dirs, files in os.walk(tmp):
                 for file in files:
@@ -729,18 +695,30 @@ def do_inject(src):
     return p.returncode == 0 and os.path.exists(OUT_IPA)
 
 done = False
-direct_urls = [
-    "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa",
-    "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa",
-    "https://archive.org/download/snapchat-ipa/Snapchat.ipa",
-    "https://archive.org/download/ios-ipa-collection/Snapchat.ipa",
-]
-for u in direct_urls:
-    if dl(u):
-        if do_inject(TMP):
-            done = True; break
-    if os.path.exists(TMP): os.remove(TMP)
 
+# 1) إذا رفعت snapchat.ipa للـ repo استخدمه أول
+for local in ("/app/snapchat.ipa", "/app/Snapchat.ipa"):
+    if os.path.isfile(local):
+        print("[local]", local)
+        if do_inject(local):
+            done = True
+            break
+
+# 2) روابط جاهزة
+if not done:
+    direct_urls = [
+        "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa",
+        "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa",
+        "https://archive.org/download/snapchat-ipa/Snapchat.ipa",
+        "https://archive.org/download/ios-ipa-collection/Snapchat.ipa",
+    ]
+    for u in direct_urls:
+        if dl(u):
+            if do_inject(TMP):
+                done = True; break
+        if os.path.exists(TMP): os.remove(TMP)
+
+# 3) بحث archive.org
 if not done:
     for u in archive_search():
         if dl(u):
