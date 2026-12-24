@@ -230,9 +230,7 @@ static IMP g_origIsProducedByAccessory = NULL;
 static BOOL my_isProducedByAccessory(id self, SEL _cmd) { return NO; }
 
 static IMP g_origTimerFire = NULL;
-static void my_timerFire(id self, SEL _cmd) {
-    // kill countdown timers (snap view time)
-}
+static void my_timerFire(id self, SEL _cmd) {}
 
 @interface SnapXSettingsVC : UIViewController <PHPickerViewControllerDelegate, MKMapViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
@@ -489,13 +487,11 @@ static void applySwizzles(void) {
     Class uir = objc_getClass("UIResponder");
     if (uir) { Method m = class_getInstanceMethod(uir, sel_registerName("motionEnded:withEvent:")); if (m) g_origMotionEnded = method_setImplementation(m, (IMP)my_motionEnded); }
 
-    // screen recording detection
     Class uis = objc_getClass("UIScreen");
     if (uis) {
         Method m = class_getInstanceMethod(uis, sel_registerName("isCaptured"));
         if (m) method_setImplementation(m, (IMP)returnNO);
     }
-    // countdown timer kill
     Class nst = objc_getClass("NSTimer");
     if (nst) {
         Method m = class_getInstanceMethod(nst, sel_registerName("fire"));
@@ -582,11 +578,13 @@ def find_app(tmp):
         for d in dirs:
             if d.endswith('.app'):
                 p = os.path.join(root, d)
-                if os.path.exists(os.path.join(p, 'Info.plist')): return p
+                if os.path.exists(os.path.join(p, 'Info.plist')):
+                    return p
     return None
 
 def find_binary(app_dir):
-    with open(os.path.join(app_dir, 'Info.plist'), 'rb') as f: info = plistlib.load(f)
+    with open(os.path.join(app_dir, 'Info.plist'), 'rb') as f:
+        info = plistlib.load(f)
     exe = info.get('CFBundleExecutable')
     if exe:
         p = os.path.join(app_dir, exe)
@@ -596,11 +594,14 @@ def find_binary(app_dir):
 def clone_ipa(ipa_in, dylib_path, ipa_out):
     tmp = tempfile.mkdtemp(prefix='snapx_')
     try:
-        with zipfile.ZipFile(ipa_in, 'r') as z: z.extractall(tmp)
+        with zipfile.ZipFile(ipa_in, 'r') as z:
+            z.extractall(tmp)
         app_dir = find_app(tmp)
-        if not app_dir: raise RuntimeError('No .app bundle')
+        if not app_dir:
+            raise RuntimeError('No .app bundle')
         plist_path = os.path.join(app_dir, 'Info.plist')
-        with open(plist_path, 'rb') as f: plist = plistlib.load(f)
+        with open(plist_path, 'rb') as f:
+            plist = plistlib.load(f)
         old_bid = plist.get('CFBundleIdentifier', '')
         plist['CFBundleIdentifier'] = NEW_BUNDLE
         plist['CFBundleDisplayName'] = NEW_NAME
@@ -610,17 +611,21 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
         plist['NSLocationWhenInUseUsageDescription'] = 'SnapX uses location'
         plist['NSLocationAlwaysUsageDescription']    = 'SnapX uses location'
         plist['MinimumOSVersion'] = '15.0'
-        with open(plist_path, 'wb') as f: plistlib.dump(plist, f)
+        with open(plist_path, 'wb') as f:
+            plistlib.dump(plist, f)
         print(f'[+] bundle: {old_bid} -> {NEW_BUNDLE}')
         for sub in ('PlugIns', 'Watch'):
             p = os.path.join(app_dir, sub)
-            if os.path.isdir(p): shutil.rmtree(p, ignore_errors=True)
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
         shutil.copy2(dylib_path, os.path.join(app_dir, 'SnapX.dylib'))
         main_bin = find_binary(app_dir)
         binary = lief.parse(main_bin)
+        if binary is None:
+            raise RuntimeError(f'lief parse failed: {main_bin}')
         binary.add_library('@executable_path/SnapX.dylib')
         binary.write(main_bin)
-        print(f'[+] injected')
+        print('[+] injected')
         for root, dirs, files in os.walk(tmp):
             if '_CodeSignature' in dirs:
                 shutil.rmtree(os.path.join(root, '_CodeSignature'), ignore_errors=True)
@@ -630,104 +635,185 @@ def clone_ipa(ipa_in, dylib_path, ipa_out):
                     full = os.path.join(root, file)
                     z.write(full, os.path.relpath(full, tmp))
         print(f'[+] wrote {ipa_out}')
+        return True
+    except Exception as e:
+        print(f'[!] inject failed: {e}')
+        return False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 if __name__ == '__main__':
-    clone_ipa(sys.argv[1], sys.argv[2], sys.argv[3])
+    ok = clone_ipa(sys.argv[1], sys.argv[2], sys.argv[3])
+    sys.exit(0 if ok else 1)
 PY_EOF
 
-# ─────────────────────────────── fetch IPA + inject
-RUN set -eux; \
-    mkdir -p /app/out; \
-    cp /app/SnapX.dylib /app/out/; \
-    IPA_IN=""; \
-    for URL in \
-      "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa" \
-      "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa" \
-      "https://archive.org/download/snapchat-ipa/Snapchat.ipa" \
-      "https://archive.org/download/ios-ipa-collection/Snapchat.ipa" \
-      ; do \
-      echo "trying: $URL"; \
-      if curl -sL --fail --max-time 600 -o /tmp/sc.ipa "$URL"; then \
-        if file /tmp/sc.ipa | grep -qi 'zip'; then IPA_IN="/tmp/sc.ipa"; echo "OK: $URL"; break; fi; \
-      fi; \
-      rm -f /tmp/sc.ipa; \
-    done; \
-    if [ -z "$IPA_IN" ]; then \
-      echo "=== archive.org search ==="; \
-      IDS=$(curl -s "https://archive.org/advancedsearch.php?q=snapchat+ipa&fl[]=identifier&rows=10&output=json" \
-        | python3 -c "import sys,json
-try:
-  d=json.load(sys.stdin)
-  for r in d.get('response',{}).get('docs',[]): print(r['identifier'])
-except: pass" 2>/dev/null || true); \
-      for ID in $IDS; do \
-        FILES=$(curl -s "https://archive.org/metadata/$ID" \
-          | python3 -c "import sys,json
-try:
-  d=json.load(sys.stdin)
-  for f in d.get('files',[]):
-    n=f['name'].lower()
-    if n.endswith('.ipa') and 'snapchat' in n: print(f['name'])
-except: pass" 2>/dev/null || true); \
-        for FILE in $FILES; do \
-          URL="https://archive.org/download/$ID/$FILE"; \
-          echo "try: $URL"; \
-          if curl -sL --fail --max-time 600 -o /tmp/sc.ipa "$URL"; then \
-            if file /tmp/sc.ipa | grep -qi 'zip'; then IPA_IN="/tmp/sc.ipa"; echo "OK: $URL"; break 2; fi; \
-          fi; \
-          rm -f /tmp/sc.ipa; \
-        done; \
-      done; \
-    fi; \
-    if [ -n "$IPA_IN" ] && [ -f "$IPA_IN" ]; then \
-      python3 /app/inject.py "$IPA_IN" /app/SnapX.dylib /app/out/SnapX-Clone.ipa && rm -f "$IPA_IN" || echo "INJECT_FAILED"; \
-    else \
-      echo "NO_IPA_AVAILABLE"; \
-    fi; \
-    ls -la /app/out/
+# ─────────────────────────────── fetch.py
+RUN cat > fetch.py << 'PY_EOF'
+import os, sys, json, subprocess, urllib.request, zipfile, shutil
 
-# ─────────────────────────────── server
+OUT = "/app/out"
+DYLIB = "/app/SnapX.dylib"
+TMP_IPA = "/tmp/sc.ipa"
+OUT_IPA = os.path.join(OUT, "SnapX-Clone.ipa")
+
+os.makedirs(OUT, exist_ok=True)
+if os.path.exists(DYLIB):
+    shutil.copy2(DYLIB, os.path.join(OUT, "SnapX.dylib"))
+
+def try_download(url, dest):
+    print(f"[try] {url}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        if zipfile.is_zipfile(dest):
+            print(f"[ok] {url}")
+            return True
+        print("[!] not a valid zip")
+    except Exception as e:
+        print(f"[!] {e}")
+    try:
+        if os.path.exists(dest):
+            os.remove(dest)
+    except Exception:
+        pass
+    return False
+
+def archive_search():
+    print("[search] archive.org")
+    try:
+        q = "https://archive.org/advancedsearch.php?q=snapchat+ipa&fl[]=identifier&rows=15&output=json"
+        with urllib.request.urlopen(q, timeout=30) as r:
+            data = json.load(r)
+        ids = [d["identifier"] for d in data.get("response", {}).get("docs", [])]
+    except Exception as e:
+        print(f"[!] search failed: {e}")
+        return []
+    results = []
+    for ident in ids:
+        try:
+            meta = f"https://archive.org/metadata/{ident}"
+            with urllib.request.urlopen(meta, timeout=30) as r:
+                md = json.load(r)
+            for f in md.get("files", []):
+                name = f.get("name", "")
+                low = name.lower()
+                if low.endswith(".ipa") and "snapchat" in low:
+                    results.append(f"https://archive.org/download/{ident}/{name}")
+                    if len(results) >= 5:
+                        return results
+        except Exception:
+            continue
+    return results
+
+def do_inject(src):
+    print(f"[inject] {src}")
+    p = subprocess.run([sys.executable, "/app/inject.py", src, DYLIB, OUT_IPA])
+    return p.returncode == 0 and os.path.exists(OUT_IPA)
+
+done = False
+
+direct_urls = [
+    "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa",
+    "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa",
+    "https://archive.org/download/snapchat-ipa/Snapchat.ipa",
+    "https://archive.org/download/ios-ipa-collection/Snapchat.ipa",
+]
+
+for u in direct_urls:
+    if try_download(u, TMP_IPA):
+        if do_inject(TMP_IPA):
+            done = True
+            break
+    if os.path.exists(TMP_IPA):
+        os.remove(TMP_IPA)
+
+if not done:
+    for u in archive_search():
+        if try_download(u, TMP_IPA):
+            if do_inject(TMP_IPA):
+                done = True
+                break
+        if os.path.exists(TMP_IPA):
+            os.remove(TMP_IPA)
+
+if os.path.exists(TMP_IPA):
+    os.remove(TMP_IPA)
+
+if done:
+    print("[+] SnapX-Clone.ipa ready")
+else:
+    print("[!] NO_IPA_AVAILABLE — only SnapX.dylib served")
+
+print("=== /app/out ===")
+for f in sorted(os.listdir(OUT)):
+    print(f, os.path.getsize(os.path.join(OUT, f)))
+PY_EOF
+
+# ─────────────────────────────── fetch + inject
+RUN python3 /app/fetch.py
+
+# ─────────────────────────────── server.py
 RUN cat > server.py << 'PY_EOF'
 import http.server, socketserver, os, urllib.parse
+
 PORT = int(os.environ.get("PORT", "8080"))
 DIRS = ["/app/out", "/app"]
+
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         p = urllib.parse.urlparse(self.path).path
         if p in ("/", ""):
             files = []
             for d in DIRS:
-                if not os.path.isdir(d): continue
+                if not os.path.isdir(d):
+                    continue
                 for f in sorted(os.listdir(d)):
-                    if f.endswith((".ipa", ".dylib", ".zip")): files.append((d, f))
+                    if f.endswith((".ipa", ".dylib", ".zip")):
+                        files.append((d, f))
             body = "<html><body style='font-family:sans-serif;padding:20px;background:#111;color:#eee'><h1>SnapX Clone</h1>"
             for d, f in files:
                 sz = os.path.getsize(os.path.join(d, f)) // 1024
                 body += f'<p><a href="/dl?d={urllib.parse.quote(d)}&f={urllib.parse.quote(f)}" style="color:#0a84ff">{f}</a> — {sz} KB</p>'
             body += "</body></html>"
-            self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
             self.wfile.write(body.encode())
         elif p == "/dl":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            d = qs.get("d", [""])[0]; f = qs.get("f", [""])[0]
-            if not d or not f or ".." in d or ".." in f: self.send_response(400); self.end_headers(); return
+            d = qs.get("d", [""])[0]
+            f = qs.get("f", [""])[0]
+            if not d or not f or ".." in d or ".." in f:
+                self.send_response(400)
+                self.end_headers()
+                return
             fp = os.path.join(d, f)
-            if not os.path.isfile(fp): self.send_response(404); self.end_headers(); return
+            if not os.path.isfile(fp):
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(os.path.getsize(fp)))
-            self.send_header("Content-Disposition", f'attachment; filename="{f}"'); self.end_headers()
+            self.send_header("Content-Disposition", f'attachment; filename="{f}"')
+            self.end_headers()
             with open(fp, "rb") as fh:
                 while True:
                     c = fh.read(65536)
-                    if not c: break
+                    if not c:
+                        break
                     self.wfile.write(c)
-        else: self.send_response(404); self.end_headers()
-    def log_message(self, *a): pass
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, *a):
+        pass
+
 socketserver.TCPServer.allow_reuse_address = True
-with socketserver.TCPServer(("0.0.0.0", PORT), H) as s: s.serve_forever()
+with socketserver.TCPServer(("0.0.0.0", PORT), H) as s:
+    s.serve_forever()
 PY_EOF
 
 EXPOSE 8080
