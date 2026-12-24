@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN ln -sf /usr/bin/ld64.lld-14 /usr/bin/ld64.lld || true
 RUN pip3 install lief
 
+# iOS SDK
 RUN set -eux; \
     curl -sSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip; \
     unzip -q /tmp/sdks.zip -d /tmp/sdkx; \
@@ -19,7 +20,7 @@ RUN set -eux; \
 
 WORKDIR /app
 
-# ─────────────────────────────── Tweak.m
+# ─────────────────────────────── Tweak.m (كامل مع stealth hooks)
 RUN cat > Tweak.m << 'M_EOF'
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -33,7 +34,6 @@ RUN cat > Tweak.m << 'M_EOF'
 #import <stdlib.h>
 #import <ctype.h>
 #import <dispatch/dispatch.h>
-#import <mach-o/dyld.h>
 
 static NSMutableSet *g_saved = nil;
 static NSURL *g_virtualCameraURL = nil;
@@ -75,7 +75,6 @@ static BOOL containsCI(const char *hay, const char *needle) {
 }
 static void noop0(id self, SEL _cmd) {}
 static BOOL returnNO(id self, SEL _cmd) { return NO; }
-static BOOL returnYES(id self, SEL _cmd) { return YES; }
 
 static void loadLocPrefs(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -111,7 +110,6 @@ static void saveVideo(NSURL *url) {
     } completionHandler:nil];
 }
 
-// ───── virtual camera
 @interface VCCaptureDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (weak) id realDelegate;
 @end
@@ -158,7 +156,6 @@ static void vcFeedLoop(void) {
     });
 }
 
-// ───── location
 static IMP g_origLocation = NULL, g_origAuthStatus = NULL, g_origServicesEnabled = NULL, g_origSetDelegate = NULL;
 static NSMutableDictionary *g_origDidUpdate = nil, *g_origDidUpdateLegacy = nil;
 static NSMutableSet *g_swizzledClasses = nil;
@@ -216,7 +213,6 @@ static void my_setDelegate(id self, SEL _cmd, id delegate) {
     ((void(*)(id,SEL,id))g_origSetDelegate)(self, _cmd, delegate);
 }
 
-// ───── UI
 @interface SnapXSettingsVC : UIViewController <PHPickerViewControllerDelegate, MKMapViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UISwitch *vcSwitch;
@@ -395,7 +391,6 @@ static void showSettings(void) {
     });
 }
 
-// ───── hooks
 static IMP g_origAddObserver = NULL;
 static void my_addObserver(id self, SEL _cmd, id obs, SEL sel, id name, id object) {
     if ([name isKindOfClass:[NSString class]] &&
@@ -424,7 +419,6 @@ static void my_motionEnded(id self, SEL _cmd, UIEventSubtype subtype, UIEvent *e
     ((void(*)(id,SEL,UIEventSubtype,UIEvent*))g_origMotionEnded)(self, _cmd, subtype, event);
 }
 
-// stealth: fileExists
 static IMP g_origFileExists = NULL;
 static BOOL isJailPath(NSString *p) {
     if (![p isKindOfClass:[NSString class]]) return NO;
@@ -442,13 +436,6 @@ static BOOL my_fileExists(id self, SEL _cmd, NSString *path) {
     return ((BOOL(*)(id,SEL,NSString*))g_origFileExists)(self, _cmd, path);
 }
 
-// stealth: dyld image count - hide injected dylibs
-static IMP g_origImageCount = NULL;
-static uint32_t my_imageCount(void) {
-    uint32_t c = ((uint32_t(*)(void))g_origImageCount)();
-    return c > 0 ? c - 2 : c;
-}
-
 static IMP g_origCanOpenURL = NULL;
 static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
     NSString *s = url.absoluteString.lowercaseString;
@@ -457,21 +444,16 @@ static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
 }
 
 static void applyStealthHooks(void) {
-    // NSFileManager
     Class nsfm = objc_getClass("NSFileManager");
     if (nsfm) {
         Method m = class_getInstanceMethod(nsfm, sel_registerName("fileExistsAtPath:"));
         if (m) g_origFileExists = method_setImplementation(m, (IMP)my_fileExists);
     }
-    // UIApplication canOpenURL
     Class app = objc_getClass("UIApplication");
     if (app) {
         Method m = class_getInstanceMethod(app, sel_registerName("canOpenURL:"));
         if (m) g_origCanOpenURL = method_setImplementation(m, (IMP)my_canOpenURL);
     }
-    // dyld image count
-    Method m = class_getInstanceMethod(objc_getClass("NSObject"), sel_registerName("self"));
-    // (we don't hook dyld directly; we rely on other checks)
 }
 
 static void applySwizzles(void) {
@@ -482,7 +464,6 @@ static void applySwizzles(void) {
     if (!g_origDidUpdateLegacy) g_origDidUpdateLegacy = [NSMutableDictionary new];
     if (!g_swizzledClasses) g_swizzledClasses = [NSMutableSet new];
 
-    // Location
     Class clm = objc_getClass("CLLocationManager");
     if (clm) {
         Method m = class_getInstanceMethod(clm, sel_registerName("location"));
@@ -501,11 +482,229 @@ static void applySwizzles(void) {
         Method m2 = class_getInstanceMethod(csi, sel_registerName("isProducedByAccessory"));
         if (m2) method_setImplementation(m2, (IMP)returnNO);
     }
-    // Notifications
     Class nc = objc_getClass("NSNotificationCenter");
     if (nc) { Method m = class_getInstanceMethod(nc, sel_registerName("addObserver:selector:name:object:")); if (m) g_origAddObserver = method_setImplementation(m, (IMP)my_addObserver); }
-    // Save hooks
     Class uiv = objc_getClass("UIImageView");
     if (uiv) { Method m = class_getInstanceMethod(uiv, sel_registerName("setImage:")); if (m) g_origSetImage = method_setImplementation(m, (IMP)my_setImage); }
     Class avpc = objc_getClass("AVPlayerViewController");
-    if (avpc) { Method m = class_getInstanceMethod(avpc, sel_registerName("setPlayer:")); if (m) g_origSetPlayer = method_setImplementation(m, (IMP)
+    if (avpc) { Method m = class_getInstanceMethod(avpc, sel_registerName("setPlayer:")); if (m) g_origSetPlayer = method_setImplementation(m, (IMP)my_setPlayer); }
+    Class uir = objc_getClass("UIResponder");
+    if (uir) { Method m = class_getInstanceMethod(uir, sel_registerName("motionEnded:withEvent:")); if (m) g_origMotionEnded = method_setImplementation(m, (IMP)my_motionEnded); }
+
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *classes = (Class*)malloc(sizeof(Class) * count);
+    if (!classes) return;
+    objc_getClassList(classes, count);
+    for (int i = 0; i < count; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!cn) continue;
+        if (strncmp(cn, "SC", 2) != 0 && !containsCI(cn, "snap")) continue;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(classes[i], &mc);
+        for (unsigned int j = 0; j < mc; j++) {
+            const char *sn = sel_getName(method_getName(ms[j]));
+            if (!sn) continue;
+            BOOL kill = NO, forceNo = NO;
+            if (containsCI(sn, "typing") && (containsCI(sn, "send") || containsCI(sn, "notif") || containsCI(sn, "post"))) kill = YES;
+            if (containsCI(sn, "screenshot") && (containsCI(sn, "send") || containsCI(sn, "notif"))) kill = YES;
+            if ((containsCI(sn, "save") || containsCI(sn, "saved")) && (containsCI(sn, "notif") || containsCI(sn, "notify"))) kill = YES;
+            if (containsCI(sn, "replay") && (containsCI(sn, "notif") || containsCI(sn, "send"))) kill = YES;
+            if (containsCI(sn, "markAsViewed") || containsCI(sn, "markViewed")) kill = YES;
+            if (containsCI(sn, "jailbreak") || containsCI(sn, "jailbroken") ||
+                containsCI(sn, "tamper") || containsCI(sn, "isHooked") ||
+                containsCI(sn, "isModified") || containsCI(sn, "isCompromised") ||
+                containsCI(sn, "isRooted") || containsCI(sn, "integrity")) forceNo = YES;
+            if (kill) method_setImplementation(ms[j], (IMP)noop0);
+            else if (forceNo) {
+                const char *rt = method_getTypeEncoding(ms[j]);
+                if (rt && (rt[0] == 'B' || rt[0] == 'c')) method_setImplementation(ms[j], (IMP)returnNO);
+            }
+        }
+        free(ms);
+    }
+    free(classes);
+    logLine(@"SnapX swizzles applied");
+}
+
+__attribute__((constructor))
+static void snapx_init(void) {
+    loadLocPrefs();
+    @autoreleasepool {
+        @try { applyStealthHooks(); } @catch (NSException *e) {}
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try { applySwizzles(); } @catch (NSException *e) {}
+        }
+    });
+}
+M_EOF
+
+# ─────────────────────────────── build dylib
+RUN set -eux; \
+    clang -target arm64-apple-ios15.0 -isysroot /opt/sdk/iPhoneOS.sdk -fobjc-arc -fblocks -c Tweak.m -o Tweak.o; \
+    LD=$(command -v ld64.lld || command -v ld64.lld-14); \
+    $LD -arch arm64 -platform_version ios 15.0 15.0 -dylib \
+        -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
+        -framework Foundation -framework UIKit -framework CoreLocation -framework MapKit \
+        -framework Photos -framework AVFoundation -framework PhotosUI \
+        -lobjc -lSystem -undefined dynamic_lookup \
+        -install_name @executable_path/SnapX.dylib -o SnapX.dylib Tweak.o; \
+    file SnapX.dylib; ls -la SnapX.dylib
+
+# ─────────────────────────────── inject.py
+RUN cat > inject.py << 'PY_EOF'
+import sys, zipfile, shutil, os, plistlib, tempfile
+import lief
+
+def find_app(tmp):
+    for root, dirs, files in os.walk(tmp):
+        for d in dirs:
+            if d.endswith('.app'):
+                p = os.path.join(root, d)
+                if os.path.exists(os.path.join(p, 'Info.plist')): return p
+    return None
+
+def find_binary(app_dir):
+    with open(os.path.join(app_dir, 'Info.plist'), 'rb') as f:
+        info = plistlib.load(f)
+    exe = info.get('CFBundleExecutable')
+    if exe:
+        p = os.path.join(app_dir, exe)
+        if os.path.exists(p): return p
+    return None
+
+def inject_ipa(ipa_in, dylib_path, ipa_out):
+    tmp = tempfile.mkdtemp(prefix='snapx_')
+    try:
+        with zipfile.ZipFile(ipa_in, 'r') as z:
+            z.extractall(tmp)
+        for root, dirs, files in os.walk(tmp):
+            for f in list(files):
+                if f in ('iTunesMetadata.plist', 'embedded.mobileprovision'):
+                    try: os.remove(os.path.join(root, f))
+                    except: pass
+            for d in list(dirs):
+                if d in ('SC_Info', '_CodeSignature'):
+                    shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+        app_dir = find_app(tmp)
+        if not app_dir: raise RuntimeError('No .app bundle')
+        shutil.copy2(dylib_path, os.path.join(app_dir, 'SnapX.dylib'))
+        main_bin = find_binary(app_dir)
+        binary = lief.parse(main_bin)
+        if binary is None: raise RuntimeError('lief parse failed')
+        binary.add_library('@executable_path/SnapX.dylib')
+        binary.write(main_bin)
+        for root, dirs, files in os.walk(app_dir):
+            if '_CodeSignature' in dirs:
+                shutil.rmtree(os.path.join(root, '_CodeSignature'), ignore_errors=True)
+        with zipfile.ZipFile(ipa_out, 'w', zipfile.ZIP_DEFLATED) as z:
+            for root, dirs, files in os.walk(tmp):
+                for file in files:
+                    full = os.path.join(root, file)
+                    z.write(full, os.path.relpath(full, tmp))
+        print(f'[+] wrote {ipa_out}')
+        return True
+    except Exception as e:
+        print(f'[!] failed: {e}')
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+if __name__ == '__main__':
+    sys.exit(0 if inject_ipa(sys.argv[1], sys.argv[2], sys.argv[3]) else 1)
+PY_EOF
+
+# ─────────────────────────────── fetch.py
+RUN cat > fetch.py << 'PY_EOF'
+import os, sys, subprocess, urllib.request, zipfile, shutil
+OUT = "/app/out"; DYLIB = "/app/SnapX.dylib"; TMP = "/tmp/sc.ipa"
+OUT_IPA = os.path.join(OUT, "Snapchat-SnapX.ipa")
+os.makedirs(OUT, exist_ok=True)
+if os.path.exists(DYLIB): shutil.copy2(DYLIB, os.path.join(OUT, "SnapX.dylib"))
+
+def dl(url):
+    print("[try]", url)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=600) as r, open(TMP, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        if zipfile.is_zipfile(TMP):
+            print("[ok]", url); return True
+    except Exception as e: print("[!]", e)
+    try: os.remove(TMP)
+    except: pass
+    return False
+
+def do_inject(src):
+    p = subprocess.run([sys.executable, "/app/inject.py", src, DYLIB, OUT_IPA])
+    return p.returncode == 0 and os.path.exists(OUT_IPA)
+
+done = False
+for local in ("/app/snapchat.ipa", "/app/Snapchat.ipa"):
+    if os.path.isfile(local):
+        print("[local]", local)
+        if do_inject(local): done = True; break
+
+if not done:
+    for u in [
+        "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa",
+        "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa",
+    ]:
+        if dl(u):
+            if do_inject(TMP): done = True; break
+        if os.path.exists(TMP): os.remove(TMP)
+
+if os.path.exists(TMP): os.remove(TMP)
+print("[+] Snapchat-SnapX.ipa ready" if done else "[!] NO_IPA_AVAILABLE")
+PY_EOF
+
+RUN python3 /app/fetch.py
+
+# ─────────────────────────────── server.py
+RUN cat > server.py << 'PY_EOF'
+import http.server, socketserver, os, urllib.parse
+PORT = int(os.environ.get("PORT", "8080"))
+DIRS = ["/app/out", "/app"]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path).path
+        if p in ("/", ""):
+            files = []
+            for d in DIRS:
+                if not os.path.isdir(d): continue
+                for f in sorted(os.listdir(d)):
+                    if f.endswith((".ipa", ".dylib", ".zip")): files.append((d, f))
+            body = "<html><body style='font-family:sans-serif;padding:20px;background:#111;color:#eee'><h1>SnapX</h1>"
+            for d, f in files:
+                sz = os.path.getsize(os.path.join(d, f)) // 1024
+                body += f'<p><a href="/dl?d={urllib.parse.quote(d)}&f={urllib.parse.quote(f)}" style="color:#0a84ff">{f}</a> — {sz} KB</p>'
+            body += "</body></html>"
+            self.send_response(200); self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body.encode())
+        elif p == "/dl":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            d = qs.get("d", [""])[0]; f = qs.get("f", [""])[0]
+            if not d or not f or ".." in d or ".." in f:
+                self.send_response(400); self.end_headers(); return
+            fp = os.path.join(d, f)
+            if not os.path.isfile(fp): self.send_response(404); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(os.path.getsize(fp)))
+            self.send_header("Content-Disposition", f'attachment; filename="{f}"'); self.end_headers()
+            with open(fp, "rb") as fh:
+                while True:
+                    c = fh.read(65536)
+                    if not c: break
+                    self.wfile.write(c)
+        else: self.send_response(404); self.end_headers()
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("0.0.0.0", PORT), H) as s: s.serve_forever()
+PY_EOF
+
+EXPOSE 8080
+CMD ["python3", "/app/server.py"]
