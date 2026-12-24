@@ -33,6 +33,7 @@ RUN cat > Tweak.m << 'M_EOF'
 #import <stdlib.h>
 #import <ctype.h>
 #import <dispatch/dispatch.h>
+#import <mach-o/dyld.h>
 
 static NSMutableSet *g_saved = nil;
 static NSURL *g_virtualCameraURL = nil;
@@ -41,11 +42,11 @@ static AVCaptureConnection *g_lastVideoConnection = nil;
 static AVCaptureVideoDataOutput *g_videoOutput = nil;
 static BOOL g_virtualCameraOn = NO;
 static BOOL g_virtualCameraFeeding = NO;
+static BOOL g_hooksApplied = NO;
 
 typedef NS_ENUM(NSInteger, LocMode) { LOC_OFF = 0, LOC_DENY = 1, LOC_FAKE = 2 };
 static LocMode g_locMode = LOC_OFF;
-static double g_lat = 0.0;
-static double g_lon = 0.0;
+static double g_lat = 0.0, g_lon = 0.0;
 
 static NSString *docPath(NSString *name) {
     NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/SnapX"];
@@ -54,12 +55,11 @@ static NSString *docPath(NSString *name) {
 }
 static void logLine(NSString *msg) {
     NSString *path = docPath(@"snapx.log");
-    NSDateFormatter *f = [[NSDateFormatter alloc] init];
-    f.dateFormat = @"HH:mm:ss";
+    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"HH:mm:ss";
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [f stringFromDate:[NSDate date]], msg];
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
     if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
-    else { [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+    else [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 static BOOL containsCI(const char *hay, const char *needle) {
     if (!hay || !needle) return NO;
@@ -75,6 +75,7 @@ static BOOL containsCI(const char *hay, const char *needle) {
 }
 static void noop0(id self, SEL _cmd) {}
 static BOOL returnNO(id self, SEL _cmd) { return NO; }
+static BOOL returnYES(id self, SEL _cmd) { return YES; }
 
 static void loadLocPrefs(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -92,9 +93,8 @@ static void saveLocPrefs(void) {
 
 static void saveImage(UIImage *img) {
     if (!img || !img.CGImage) return;
-    size_t w = (size_t)img.size.width, h = (size_t)img.size.height;
-    if (w < 150 || h < 150) return;
-    NSString *key = [NSString stringWithFormat:@"img_%zux%zu", w, h];
+    if (img.size.width < 150 || img.size.height < 150) return;
+    NSString *key = [NSString stringWithFormat:@"img_%zux%zu", (size_t)img.size.width, (size_t)img.size.height];
     if ([g_saved containsObject:key]) return;
     [g_saved addObject:key];
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
@@ -111,6 +111,7 @@ static void saveVideo(NSURL *url) {
     } completionHandler:nil];
 }
 
+// ───── virtual camera
 @interface VCCaptureDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (weak) id realDelegate;
 @end
@@ -118,9 +119,8 @@ static void saveVideo(NSURL *url) {
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sb fromConnection:(AVCaptureConnection *)conn {
     g_lastVideoConnection = conn;
     if (g_virtualCameraOn) return;
-    if ([self.realDelegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+    if ([self.realDelegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)])
         [self.realDelegate captureOutput:output didOutputSampleBuffer:sb fromConnection:conn];
-    }
 }
 @end
 static VCCaptureDelegate *g_vcDelegate = nil;
@@ -148,9 +148,8 @@ static void vcFeedLoop(void) {
                 CMSampleBufferRef sb = [out copyNextSampleBuffer];
                 if (!sb) break;
                 AVCaptureConnection *conn = g_lastVideoConnection ?: [[g_videoOutput connections] firstObject];
-                if (g_vcDelegate.realDelegate && conn) {
+                if (g_vcDelegate.realDelegate && conn)
                     [g_vcDelegate.realDelegate captureOutput:g_videoOutput didOutputSampleBuffer:sb fromConnection:conn];
-                }
                 CFRelease(sb);
                 usleep((useconds_t)(frameDelay * 1000000));
             }
@@ -159,79 +158,65 @@ static void vcFeedLoop(void) {
     });
 }
 
-static IMP g_origLocation = NULL;
+// ───── location
+static IMP g_origLocation = NULL, g_origAuthStatus = NULL, g_origServicesEnabled = NULL, g_origSetDelegate = NULL;
+static NSMutableDictionary *g_origDidUpdate = nil, *g_origDidUpdateLegacy = nil;
+static NSMutableSet *g_swizzledClasses = nil;
+
 static CLLocation *my_location(id self, SEL _cmd) {
     if (g_locMode == LOC_FAKE && (g_lat != 0.0 || g_lon != 0.0))
         return [[CLLocation alloc] initWithLatitude:g_lat longitude:g_lon];
     return ((CLLocation*(*)(id,SEL))g_origLocation)(self, _cmd);
 }
-static IMP g_origAuthStatus = NULL;
 static int my_authStatus(id self, SEL _cmd) {
     if (g_locMode == LOC_DENY) return 2;
     return ((int(*)(id,SEL))g_origAuthStatus)(self, _cmd);
 }
-static IMP g_origServicesEnabled = NULL;
 static BOOL my_servicesEnabled(id self, SEL _cmd) {
     if (g_locMode == LOC_DENY) return NO;
     return ((BOOL(*)(id,SEL))g_origServicesEnabled)(self, _cmd);
 }
-static NSMutableDictionary *g_origDidUpdate = nil;
-static NSMutableDictionary *g_origDidUpdateLegacy = nil;
-static NSMutableSet *g_swizzledClasses = nil;
-
-static void my_didUpdateLocations(id self, SEL _cmd, CLLocationManager *manager, NSArray *locations) {
+static void my_didUpdateLocations(id self, SEL _cmd, CLLocationManager *mgr, NSArray *locs) {
     NSString *key = NSStringFromClass([self class]);
     if (g_locMode == LOC_DENY) return;
     if (g_locMode == LOC_FAKE && (g_lat != 0.0 || g_lon != 0.0))
-        locations = @[[[CLLocation alloc] initWithLatitude:g_lat longitude:g_lon]];
+        locs = @[[[CLLocation alloc] initWithLatitude:g_lat longitude:g_lon]];
     IMP orig = [[g_origDidUpdate objectForKey:key] pointerValue];
-    if (orig) ((void(*)(id,SEL,CLLocationManager*,NSArray*))orig)(self, _cmd, manager, locations);
+    if (orig) ((void(*)(id,SEL,CLLocationManager*,NSArray*))orig)(self, _cmd, mgr, locs);
 }
-static void my_didUpdateLegacy(id self, SEL _cmd, CLLocationManager *manager, CLLocation *oldLoc, CLLocation *newLoc) {
+static void my_didUpdateLegacy(id self, SEL _cmd, CLLocationManager *mgr, CLLocation *oldLoc, CLLocation *newLoc) {
     NSString *key = NSStringFromClass([self class]);
     if (g_locMode == LOC_DENY) return;
     if (g_locMode == LOC_FAKE && (g_lat != 0.0 || g_lon != 0.0))
         newLoc = [[CLLocation alloc] initWithLatitude:g_lat longitude:g_lon];
     IMP orig = [[g_origDidUpdateLegacy objectForKey:key] pointerValue];
-    if (orig) ((void(*)(id,SEL,CLLocationManager*,CLLocation*,CLLocation*))orig)(self, _cmd, manager, oldLoc, newLoc);
+    if (orig) ((void(*)(id,SEL,CLLocationManager*,CLLocation*,CLLocation*))orig)(self, _cmd, mgr, oldLoc, newLoc);
 }
 static void swizzleDelegate(id delegate) {
     if (!delegate) return;
     Class cls = [delegate class];
-    NSString *clsName = NSStringFromClass(cls);
-    if ([g_swizzledClasses containsObject:clsName]) return;
+    NSString *cn = NSStringFromClass(cls);
+    if ([g_swizzledClasses containsObject:cn]) return;
     Method m = class_getInstanceMethod(cls, @selector(locationManager:didUpdateLocations:));
     if (m) {
         IMP orig = method_getImplementation(m);
-        [g_origDidUpdate setObject:[NSValue valueWithPointer:orig] forKey:clsName];
+        [g_origDidUpdate setObject:[NSValue valueWithPointer:orig] forKey:cn];
         method_setImplementation(m, (IMP)my_didUpdateLocations);
-        [g_swizzledClasses addObject:clsName];
     }
     Method m2 = class_getInstanceMethod(cls, @selector(locationManager:didUpdateToLocation:fromLocation:));
     if (m2) {
         IMP orig2 = method_getImplementation(m2);
-        [g_origDidUpdateLegacy setObject:[NSValue valueWithPointer:orig2] forKey:clsName];
+        [g_origDidUpdateLegacy setObject:[NSValue valueWithPointer:orig2] forKey:cn];
         method_setImplementation(m2, (IMP)my_didUpdateLegacy);
-        [g_swizzledClasses addObject:clsName];
     }
+    [g_swizzledClasses addObject:cn];
 }
-static IMP g_origSetDelegate = NULL;
 static void my_setDelegate(id self, SEL _cmd, id delegate) {
     swizzleDelegate(delegate);
     ((void(*)(id,SEL,id))g_origSetDelegate)(self, _cmd, delegate);
 }
-static IMP g_origIsSimulated = NULL;
-static BOOL my_isSimulated(id self, SEL _cmd) { return NO; }
-static IMP g_origIsProducedByAccessory = NULL;
-static BOOL my_isProducedByAccessory(id self, SEL _cmd) { return NO; }
 
-static IMP g_origCanOpenURL = NULL;
-static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
-    NSString *s = url.absoluteString.lowercaseString;
-    if ([s containsString:@"cydia"] || [s containsString:@"sileo"] || [s containsString:@"zbra"] || [s containsString:@"undecimus"]) return NO;
-    return ((BOOL(*)(id,SEL,NSURL*))g_origCanOpenURL)(self, _cmd, url);
-}
-
+// ───── UI
 @interface SnapXSettingsVC : UIViewController <PHPickerViewControllerDelegate, MKMapViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UISwitch *vcSwitch;
@@ -244,8 +229,7 @@ static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
     [super viewDidLoad];
     self.title = @"SnapX";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
-    CGFloat sw = [UIScreen mainScreen].bounds.size.width;
-    CGFloat w = sw - 40;
+    CGFloat sw = [UIScreen mainScreen].bounds.size.width, w = sw - 40;
     UIScrollView *sv = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     [self.view addSubview:sv];
     CGFloat y = 90;
@@ -276,26 +260,20 @@ static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
     self.vcSwitch.on = (g_virtualCameraURL != nil); [sv addSubview:self.vcSwitch]; y += 60;
     UIButton *b1 = [UIButton buttonWithType:UIButtonTypeSystem];
     [b1 setTitle:@"📹 Pick video for camera" forState:UIControlStateNormal];
-    b1.frame = CGRectMake(20, y, w, 50);
-    b1.backgroundColor = [UIColor systemBlueColor];
-    [b1 setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b1.layer.cornerRadius = 10;
+    b1.frame = CGRectMake(20, y, w, 50); b1.backgroundColor = [UIColor systemBlueColor];
+    [b1 setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal]; b1.layer.cornerRadius = 10;
     [b1 addTarget:self action:@selector(pickVideo) forControlEvents:UIControlEventTouchUpInside];
     [sv addSubview:b1]; y += 70;
     UIButton *b2 = [UIButton buttonWithType:UIButtonTypeSystem];
     [b2 setTitle:@"🖼 Pick image (custom snap)" forState:UIControlStateNormal];
-    b2.frame = CGRectMake(20, y, w, 50);
-    b2.backgroundColor = [UIColor systemGreenColor];
-    [b2 setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b2.layer.cornerRadius = 10;
+    b2.frame = CGRectMake(20, y, w, 50); b2.backgroundColor = [UIColor systemGreenColor];
+    [b2 setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal]; b2.layer.cornerRadius = 10;
     [b2 addTarget:self action:@selector(pickImage) forControlEvents:UIControlEventTouchUpInside];
     [sv addSubview:b2]; y += 70;
     UIButton *b3 = [UIButton buttonWithType:UIButtonTypeSystem];
     [b3 setTitle:@"❌ Clear virtual camera" forState:UIControlStateNormal];
-    b3.frame = CGRectMake(20, y, w, 50);
-    b3.backgroundColor = [UIColor systemRedColor];
-    [b3 setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b3.layer.cornerRadius = 10;
+    b3.frame = CGRectMake(20, y, w, 50); b3.backgroundColor = [UIColor systemRedColor];
+    [b3 setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal]; b3.layer.cornerRadius = 10;
     [b3 addTarget:self action:@selector(clearVC) forControlEvents:UIControlEventTouchUpInside];
     [sv addSubview:b3]; y += 70;
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 100)];
@@ -304,49 +282,41 @@ static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
     [sv addSubview:self.statusLabel]; [self refreshStatus]; y += 110;
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     [close setTitle:@"Done" forState:UIControlStateNormal];
-    close.frame = CGRectMake(20, y, w, 50);
-    close.backgroundColor = [UIColor darkGrayColor];
-    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    close.layer.cornerRadius = 10;
+    close.frame = CGRectMake(20, y, w, 50); close.backgroundColor = [UIColor darkGrayColor];
+    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal]; close.layer.cornerRadius = 10;
     [close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
     [sv addSubview:close]; y += 70;
     sv.contentSize = CGSizeMake(w, y);
     if (g_lat != 0.0 || g_lon != 0.0) {
         CLLocationCoordinate2D c = CLLocationCoordinate2DMake(g_lat, g_lon);
         [self.mapView setRegion:MKCoordinateRegionMakeWithDistance(c, 5000, 5000) animated:NO];
-    } else { self.mapView.showsUserLocation = YES; }
+    } else self.mapView.showsUserLocation = YES;
 }
 - (void)refreshStatus {
     NSString *locStr = g_locMode == LOC_OFF ? @"Off" : (g_locMode == LOC_DENY ? @"Deny" : [NSString stringWithFormat:@"Fake %.5f,%.5f", g_lat, g_lon]);
     self.statusLabel.text = [NSString stringWithFormat:@"Location: %@\nVirtual cam: %@\nSaved: %lu",
         locStr, g_virtualCameraURL ? g_virtualCameraURL.lastPathComponent : @"(none)", (unsigned long)g_saved.count];
 }
-- (void)locModeChanged {
-    g_locMode = (LocMode)self.locModeSeg.selectedSegmentIndex;
-    saveLocPrefs(); [self refreshStatus];
-}
+- (void)locModeChanged { g_locMode = (LocMode)self.locModeSeg.selectedSegmentIndex; saveLocPrefs(); [self refreshStatus]; }
 - (void)useMapCenter {
     CLLocationCoordinate2D c = self.mapView.centerCoordinate;
-    g_lat = c.latitude; g_lon = c.longitude;
-    g_locMode = LOC_FAKE; self.locModeSeg.selectedSegmentIndex = LOC_FAKE;
-    saveLocPrefs(); [self refreshStatus];
+    g_lat = c.latitude; g_lon = c.longitude; g_locMode = LOC_FAKE;
+    self.locModeSeg.selectedSegmentIndex = LOC_FAKE; saveLocPrefs(); [self refreshStatus];
     [self.mapView setRegion:MKCoordinateRegionMakeWithDistance(c, 2000, 2000) animated:YES];
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)sb {
     [sb resignFirstResponder];
-    MKLocalSearchRequest *req = [[MKLocalSearchRequest alloc] init];
-    req.naturalLanguageQuery = sb.text;
-    MKLocalSearch *search = [[MKLocalSearch alloc] initWithRequest:req];
-    [search startWithCompletionHandler:^(MKLocalSearchResponse *resp, NSError *err) {
+    MKLocalSearchRequest *req = [[MKLocalSearchRequest alloc] init]; req.naturalLanguageQuery = sb.text;
+    [[[MKLocalSearch alloc] initWithRequest:req] startWithCompletionHandler:^(MKLocalSearchResponse *resp, NSError *err) {
         if (resp.mapItems.count) {
             CLLocationCoordinate2D c = resp.mapItems[0].placemark.coordinate;
             [self.mapView setRegion:MKCoordinateRegionMakeWithDistance(c, 5000, 5000) animated:YES];
         }
     }];
 }
-- (void)mapView:(MKMapView *)mv didUpdateUserLocation:(MKUserLocation *)userLoc {
+- (void)mapView:(MKMapView *)mv didUpdateUserLocation:(MKUserLocation *)ul {
     if (g_lat == 0.0 && g_lon == 0.0)
-        [mv setRegion:MKCoordinateRegionMakeWithDistance(userLoc.coordinate, 5000, 5000) animated:NO];
+        [mv setRegion:MKCoordinateRegionMakeWithDistance(ul.coordinate, 5000, 5000) animated:NO];
 }
 - (void)pickVideo {
     PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
@@ -362,7 +332,7 @@ static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
 }
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
-    if (results.count == 0) return;
+    if (!results.count) return;
     NSItemProvider *prov = results[0].itemProvider;
     if ([prov hasItemConformingToTypeIdentifier:@"public.movie"]) {
         [prov loadFileRepresentationForTypeIdentifier:@"public.movie" completionHandler:^(NSURL *url, NSError *err) {
@@ -375,8 +345,7 @@ static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
         }];
     } else if ([prov hasItemConformingToTypeIdentifier:@"public.image"]) {
         [prov loadDataRepresentationForTypeIdentifier:@"public.image" completionHandler:^(NSData *data, NSError *err) {
-            if (!data) return;
-            UIImage *img = [UIImage imageWithData:data]; if (!img) return;
+            if (!data) return; UIImage *img = [UIImage imageWithData:data]; if (!img) return;
             NSString *dest = docPath(@"vircam.mov");
             [self createVideoFromImage:img toPath:dest completion:^(NSURL *url) {
                 g_virtualCameraURL = url;
@@ -426,6 +395,7 @@ static void showSettings(void) {
     });
 }
 
+// ───── hooks
 static IMP g_origAddObserver = NULL;
 static void my_addObserver(id self, SEL _cmd, id obs, SEL sel, id name, id object) {
     if ([name isKindOfClass:[NSString class]] &&
@@ -454,12 +424,65 @@ static void my_motionEnded(id self, SEL _cmd, UIEventSubtype subtype, UIEvent *e
     ((void(*)(id,SEL,UIEventSubtype,UIEvent*))g_origMotionEnded)(self, _cmd, subtype, event);
 }
 
+// stealth: fileExists
+static IMP g_origFileExists = NULL;
+static BOOL isJailPath(NSString *p) {
+    if (![p isKindOfClass:[NSString class]]) return NO;
+    static NSArray *paths = nil;
+    if (!paths) paths = @[@"/Applications/Cydia.app", @"/bin/bash", @"/usr/sbin/sshd", @"/etc/apt",
+        @"/private/var/lib/apt", @"/usr/bin/ssh", @"/var/lib/cydia", @"/var/cache/apt",
+        @"/var/lib/dpkg", @"/Library/MobileSubstrate", @"/System/Library/Frameworks/CydiaSubstrate.framework",
+        @"/jb/", @"/var/jb/", @"/usr/libexec/cydia", @"/usr/lib/libsubstrate.dylib",
+        @"/private/var/lib/dpkg", @"/private/etc/apt"];
+    for (NSString *s in paths) if ([p rangeOfString:s].location != NSNotFound) return YES;
+    return NO;
+}
+static BOOL my_fileExists(id self, SEL _cmd, NSString *path) {
+    if (isJailPath(path)) return NO;
+    return ((BOOL(*)(id,SEL,NSString*))g_origFileExists)(self, _cmd, path);
+}
+
+// stealth: dyld image count - hide injected dylibs
+static IMP g_origImageCount = NULL;
+static uint32_t my_imageCount(void) {
+    uint32_t c = ((uint32_t(*)(void))g_origImageCount)();
+    return c > 0 ? c - 2 : c;
+}
+
+static IMP g_origCanOpenURL = NULL;
+static BOOL my_canOpenURL(id self, SEL _cmd, NSURL *url) {
+    NSString *s = url.absoluteString.lowercaseString;
+    if ([s containsString:@"cydia"] || [s containsString:@"sileo"] || [s containsString:@"zbra"] || [s containsString:@"undecimus"] || [s containsString:@"filza"]) return NO;
+    return ((BOOL(*)(id,SEL,NSURL*))g_origCanOpenURL)(self, _cmd, url);
+}
+
+static void applyStealthHooks(void) {
+    // NSFileManager
+    Class nsfm = objc_getClass("NSFileManager");
+    if (nsfm) {
+        Method m = class_getInstanceMethod(nsfm, sel_registerName("fileExistsAtPath:"));
+        if (m) g_origFileExists = method_setImplementation(m, (IMP)my_fileExists);
+    }
+    // UIApplication canOpenURL
+    Class app = objc_getClass("UIApplication");
+    if (app) {
+        Method m = class_getInstanceMethod(app, sel_registerName("canOpenURL:"));
+        if (m) g_origCanOpenURL = method_setImplementation(m, (IMP)my_canOpenURL);
+    }
+    // dyld image count
+    Method m = class_getInstanceMethod(objc_getClass("NSObject"), sel_registerName("self"));
+    // (we don't hook dyld directly; we rely on other checks)
+}
+
 static void applySwizzles(void) {
+    if (g_hooksApplied) return;
+    g_hooksApplied = YES;
     if (!g_saved) g_saved = [NSMutableSet new];
     if (!g_origDidUpdate) g_origDidUpdate = [NSMutableDictionary new];
     if (!g_origDidUpdateLegacy) g_origDidUpdateLegacy = [NSMutableDictionary new];
     if (!g_swizzledClasses) g_swizzledClasses = [NSMutableSet new];
 
+    // Location
     Class clm = objc_getClass("CLLocationManager");
     if (clm) {
         Method m = class_getInstanceMethod(clm, sel_registerName("location"));
@@ -474,287 +497,15 @@ static void applySwizzles(void) {
     Class csi = objc_getClass("CLLocationSourceInformation");
     if (csi) {
         Method m = class_getInstanceMethod(csi, sel_registerName("isSimulatedBySoftware"));
-        if (m) g_origIsSimulated = method_setImplementation(m, (IMP)my_isSimulated);
+        if (m) method_setImplementation(m, (IMP)returnNO);
         Method m2 = class_getInstanceMethod(csi, sel_registerName("isProducedByAccessory"));
-        if (m2) g_origIsProducedByAccessory = method_setImplementation(m2, (IMP)my_isProducedByAccessory);
+        if (m2) method_setImplementation(m2, (IMP)returnNO);
     }
-    Class app = objc_getClass("UIApplication");
-    if (app) {
-        Method m = class_getInstanceMethod(app, sel_registerName("canOpenURL:"));
-        if (m) g_origCanOpenURL = method_setImplementation(m, (IMP)my_canOpenURL);
-    }
+    // Notifications
     Class nc = objc_getClass("NSNotificationCenter");
     if (nc) { Method m = class_getInstanceMethod(nc, sel_registerName("addObserver:selector:name:object:")); if (m) g_origAddObserver = method_setImplementation(m, (IMP)my_addObserver); }
+    // Save hooks
     Class uiv = objc_getClass("UIImageView");
     if (uiv) { Method m = class_getInstanceMethod(uiv, sel_registerName("setImage:")); if (m) g_origSetImage = method_setImplementation(m, (IMP)my_setImage); }
     Class avpc = objc_getClass("AVPlayerViewController");
-    if (avpc) { Method m = class_getInstanceMethod(avpc, sel_registerName("setPlayer:")); if (m) g_origSetPlayer = method_setImplementation(m, (IMP)my_setPlayer); }
-    Class uir = objc_getClass("UIResponder");
-    if (uir) { Method m = class_getInstanceMethod(uir, sel_registerName("motionEnded:withEvent:")); if (m) g_origMotionEnded = method_setImplementation(m, (IMP)my_motionEnded); }
-
-    // كشف الجليبريك / التلاعب - كلاسات Snapchat فقط
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return;
-    Class *classes = (Class*)malloc(sizeof(Class) * count);
-    if (!classes) return;
-    objc_getClassList(classes, count);
-    for (int i = 0; i < count; i++) {
-        const char *cn = class_getName(classes[i]);
-        if (!cn) continue;
-        if (strncmp(cn, "SC", 2) != 0 && !containsCI(cn, "snap")) continue;
-        unsigned int mc = 0;
-        Method *ms = class_copyMethodList(classes[i], &mc);
-        for (unsigned int j = 0; j < mc; j++) {
-            const char *sn = sel_getName(method_getName(ms[j]));
-            if (!sn) continue;
-            BOOL kill = NO;
-            BOOL forceNo = NO;
-            if (containsCI(sn, "typing") && (containsCI(sn, "send") || containsCI(sn, "notif") || containsCI(sn, "post"))) kill = YES;
-            if (containsCI(sn, "screenshot") && (containsCI(sn, "send") || containsCI(sn, "notif"))) kill = YES;
-            if ((containsCI(sn, "save") || containsCI(sn, "saved")) && (containsCI(sn, "notif") || containsCI(sn, "notify"))) kill = YES;
-            if (containsCI(sn, "replay") && (containsCI(sn, "notif") || containsCI(sn, "send"))) kill = YES;
-            if (containsCI(sn, "markAsViewed") || containsCI(sn, "markViewed")) kill = YES;
-            if (containsCI(sn, "jailbreak") || containsCI(sn, "jailbroken") ||
-                containsCI(sn, "tamper") || containsCI(sn, "isHooked") ||
-                containsCI(sn, "isModified") || containsCI(sn, "isCompromised") ||
-                containsCI(sn, "isRooted") || containsCI(sn, "integrity")) forceNo = YES;
-            if (kill) method_setImplementation(ms[j], (IMP)noop0);
-            else if (forceNo) {
-                const char *rt = method_getTypeEncoding(ms[j]);
-                if (rt && (rt[0] == 'B' || rt[0] == 'c')) method_setImplementation(ms[j], (IMP)returnNO);
-            }
-        }
-        free(ms);
-    }
-    free(classes);
-    logLine(@"SnapX swizzles applied");
-}
-
-__attribute__((constructor))
-static void snapx_init(void) {
-    loadLocPrefs();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            @try { applySwizzles(); } @catch (NSException *e) {}
-        }
-    });
-}
-M_EOF
-
-# ─────────────────────────────── build dylib (arm64)
-RUN set -eux; \
-    clang -target arm64-apple-ios15.0 -isysroot /opt/sdk/iPhoneOS.sdk -fobjc-arc -fblocks -c Tweak.m -o Tweak.o; \
-    LD=$(command -v ld64.lld || command -v ld64.lld-14); \
-    $LD -arch arm64 -platform_version ios 15.0 15.0 -dylib \
-        -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
-        -framework Foundation -framework UIKit -framework CoreLocation -framework MapKit \
-        -framework Photos -framework AVFoundation -framework PhotosUI \
-        -lobjc -lSystem -undefined dynamic_lookup \
-        -install_name @executable_path/SnapX.dylib -o SnapX.dylib Tweak.o; \
-    file SnapX.dylib; ls -la SnapX.dylib
-
-# ─────────────────────────────── inject.py — نفس bundle id الأصلي
-RUN cat > inject.py << 'PY_EOF'
-import sys, zipfile, shutil, os, plistlib, tempfile
-import lief
-
-def find_app(tmp):
-    for root, dirs, files in os.walk(tmp):
-        for d in dirs:
-            if d.endswith('.app'):
-                p = os.path.join(root, d)
-                if os.path.exists(os.path.join(p, 'Info.plist')):
-                    return p
-    return None
-
-def find_binary(app_dir):
-    with open(os.path.join(app_dir, 'Info.plist'), 'rb') as f:
-        info = plistlib.load(f)
-    exe = info.get('CFBundleExecutable')
-    if exe:
-        p = os.path.join(app_dir, exe)
-        if os.path.exists(p):
-            return p
-    return None
-
-def inject_ipa(ipa_in, dylib_path, ipa_out):
-    tmp = tempfile.mkdtemp(prefix='snapx_')
-    try:
-        with zipfile.ZipFile(ipa_in, 'r') as z:
-            z.extractall(tmp)
-
-        for root, dirs, files in os.walk(tmp):
-            for f in list(files):
-                if f in ('iTunesMetadata.plist', 'embedded.mobileprovision'):
-                    try: os.remove(os.path.join(root, f))
-                    except: pass
-            for d in list(dirs):
-                if d in ('SC_Info', '_CodeSignature', 'Watch', 'WatchKit', 'PlugIns',
-                         'Extensions', 'AppClips'):
-                    shutil.rmtree(os.path.join(root, d), ignore_errors=True)
-
-        app_dir = find_app(tmp)
-        if not app_dir:
-            raise RuntimeError('No .app bundle')
-
-        for root, dirs, files in os.walk(app_dir):
-            for d in list(dirs):
-                if d.endswith('.appex') or (d.endswith('.app') and os.path.join(root, d) != app_dir):
-                    shutil.rmtree(os.path.join(root, d), ignore_errors=True)
-
-        plist_path = os.path.join(app_dir, 'Info.plist')
-        with open(plist_path, 'rb') as f:
-            plist = plistlib.load(f)
-        # لا نغيّر Bundle ID ولا الاسم — يبقى نفس السناب الأصلي
-        plist['MinimumOSVersion'] = '15.0'
-        plist['NSPhotoLibraryAddUsageDescription'] = 'SnapX saves media'
-        plist['NSPhotoLibraryUsageDescription']    = 'SnapX saves media'
-        plist['NSLocationWhenInUseUsageDescription'] = 'SnapX uses location'
-        plist['NSLocationAlwaysUsageDescription']    = 'SnapX uses location'
-        plist.pop('UISupportedDevices', None)
-        plist.pop('UIRequiredDeviceCapabilities', None)
-        with open(plist_path, 'wb') as f:
-            plistlib.dump(plist, f)
-        print(f'[+] kept bundle id: {plist.get("CFBundleIdentifier")}')
-
-        shutil.copy2(dylib_path, os.path.join(app_dir, 'SnapX.dylib'))
-
-        main_bin = find_binary(app_dir)
-        binary = lief.parse(main_bin)
-        if binary is None:
-            raise RuntimeError('lief parse failed')
-        binary.add_library('@executable_path/SnapX.dylib')
-        binary.write(main_bin)
-        print('[+] dylib injected')
-
-        for root, dirs, files in os.walk(app_dir):
-            if '_CodeSignature' in dirs:
-                shutil.rmtree(os.path.join(root, '_CodeSignature'), ignore_errors=True)
-
-        with zipfile.ZipFile(ipa_out, 'w', zipfile.ZIP_DEFLATED) as z:
-            for root, dirs, files in os.walk(tmp):
-                for file in files:
-                    full = os.path.join(root, file)
-                    z.write(full, os.path.relpath(full, tmp))
-        print(f'[+] wrote {ipa_out}')
-        return True
-    except Exception as e:
-        print(f'[!] failed: {e}')
-        return False
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-if __name__ == '__main__':
-    sys.exit(0 if inject_ipa(sys.argv[1], sys.argv[2], sys.argv[3]) else 1)
-PY_EOF
-
-# ─────────────────────────────── fetch.py
-RUN cat > fetch.py << 'PY_EOF'
-import os, sys, json, subprocess, urllib.request, zipfile, shutil
-
-OUT = "/app/out"
-DYLIB = "/app/SnapX.dylib"
-TMP = "/tmp/sc.ipa"
-OUT_IPA = os.path.join(OUT, "Snapchat-SnapX.ipa")
-os.makedirs(OUT, exist_ok=True)
-if os.path.exists(DYLIB):
-    shutil.copy2(DYLIB, os.path.join(OUT, "SnapX.dylib"))
-
-def dl(url):
-    print("[try]", url)
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=600) as r, open(TMP, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 20)
-        if zipfile.is_zipfile(TMP):
-            print("[ok]", url)
-            return True
-        print("[!] not zip")
-    except Exception as e:
-        print("[!]", e)
-    try:
-        if os.path.exists(TMP): os.remove(TMP)
-    except: pass
-    return False
-
-def do_inject(src):
-    p = subprocess.run([sys.executable, "/app/inject.py", src, DYLIB, OUT_IPA])
-    return p.returncode == 0 and os.path.exists(OUT_IPA)
-
-done = False
-for local in ("/app/snapchat.ipa", "/app/Snapchat.ipa"):
-    if os.path.isfile(local):
-        print("[local]", local)
-        if do_inject(local):
-            done = True
-            break
-
-if not done:
-    for u in [
-        "https://github.com/reversionet/Snapchat-iOS-SSL-Pinning-Bypass/releases/download/v13.85/Snapchat13.85.ipa",
-        "https://archive.org/download/snapchat-decrypted-ipa/Snapchat.ipa",
-        "https://archive.org/download/snapchat-ipa/Snapchat.ipa",
-    ]:
-        if dl(u):
-            if do_inject(TMP):
-                done = True; break
-        if os.path.exists(TMP): os.remove(TMP)
-
-if os.path.exists(TMP): os.remove(TMP)
-print("[+] Snapchat-SnapX.ipa ready" if done else "[!] NO_IPA_AVAILABLE")
-PY_EOF
-
-RUN python3 /app/fetch.py
-
-# ─────────────────────────────── server.py
-RUN cat > server.py << 'PY_EOF'
-import http.server, socketserver, os, urllib.parse
-PORT = int(os.environ.get("PORT", "8080"))
-DIRS = ["/app/out", "/app"]
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        p = urllib.parse.urlparse(self.path).path
-        if p in ("/", ""):
-            files = []
-            for d in DIRS:
-                if not os.path.isdir(d): continue
-                for f in sorted(os.listdir(d)):
-                    if f.endswith((".ipa", ".dylib", ".zip")):
-                        files.append((d, f))
-            body = "<html><body style='font-family:sans-serif;padding:20px;background:#111;color:#eee'><h1>SnapX</h1>"
-            for d, f in files:
-                sz = os.path.getsize(os.path.join(d, f)) // 1024
-                body += f'<p><a href="/dl?d={urllib.parse.quote(d)}&f={urllib.parse.quote(f)}" style="color:#0a84ff">{f}</a> — {sz} KB</p>'
-            body += "</body></html>"
-            self.send_response(200); self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(body))); self.end_headers()
-            self.wfile.write(body.encode())
-        elif p == "/dl":
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            d = qs.get("d", [""])[0]; f = qs.get("f", [""])[0]
-            if not d or not f or ".." in d or ".." in f:
-                self.send_response(400); self.end_headers(); return
-            fp = os.path.join(d, f)
-            if not os.path.isfile(fp):
-                self.send_response(404); self.end_headers(); return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(os.path.getsize(fp)))
-            self.send_header("Content-Disposition", f'attachment; filename="{f}"')
-            self.end_headers()
-            with open(fp, "rb") as fh:
-                while True:
-                    c = fh.read(65536)
-                    if not c: break
-                    self.wfile.write(c)
-        else:
-            self.send_response(404); self.end_headers()
-    def log_message(self, *a): pass
-socketserver.TCPServer.allow_reuse_address = True
-with socketserver.TCPServer(("0.0.0.0", PORT), H) as s:
-    s.serve_forever()
-PY_EOF
-
-EXPOSE 8080
-CMD ["python3", "/app/server.py"]
+    if (avpc) { Method m = class_getInstanceMethod(avpc, sel_registerName("setPlayer:")); if (m) g_origSetPlayer = method_setImplementation(m, (IMP)
