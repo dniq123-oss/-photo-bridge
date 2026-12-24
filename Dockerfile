@@ -285,19 +285,12 @@ RUN set -eux; \
 # ─────────────── link executable
 RUN set -eux; \
     LD=$(command -v ld64.lld || command -v ld64.lld-14); \
-    CRT1=$(find /opt/sdk/iPhoneOS.sdk -name crt1.o | head -1); \
     $LD -arch arm64 -platform_version ios 15.0 15.0 -execute \
         -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
         -framework UIKit -framework Foundation -framework UserNotifications \
         -lobjc -lSystem -undefined dynamic_lookup -e _main \
         -o build/JailbreakWatch.app/JailbreakWatch \
-        $CRT1 main.o AppDelegate.o ViewController.o || \
-    ( $LD -arch arm64 -platform_version ios 15.0 15.0 -execute \
-        -syslibroot /opt/sdk/iPhoneOS.sdk -L/opt/sdk/iPhoneOS.sdk/usr/lib \
-        -framework UIKit -framework Foundation -framework UserNotifications \
-        -lobjc -lSystem -undefined dynamic_lookup -e _main \
-        -o build/JailbreakWatch.app/JailbreakWatch \
-        main.o AppDelegate.o ViewController.o ); \
+        main.o AppDelegate.o ViewController.o; \
     chmod +x build/JailbreakWatch.app/JailbreakWatch; \
     file build/JailbreakWatch.app/JailbreakWatch
 
@@ -348,8 +341,8 @@ P_EOF
 RUN set -eux; \
     rm -rf Payload; mkdir -p Payload; \
     cp -r build/JailbreakWatch.app Payload/; \
-    zip -qr JailbreakWatch.ipa Payload; \
-    cp JailbreakWatch.ipa /app/JailbreakWatch.ipa; \
+    rm -f /app/JailbreakWatch.ipa; \
+    zip -qr /app/JailbreakWatch.ipa Payload; \
     ls -la /app/JailbreakWatch.ipa
 
 # ─────────────── server
