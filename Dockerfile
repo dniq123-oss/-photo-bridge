@@ -49,6 +49,7 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
 #include <orbis/VideoOut.h>
+#include <orbis/Sysmodule.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -85,6 +86,7 @@ extern "C" {
 #define FB_W             1920
 #define FB_H             1080
 #define DZ_PREFIX        "DARK00004_"
+#define FB_ALIGN         0x200000
 
 static int         g_srv = -1;
 static std::string g_mode = "idle";
@@ -274,10 +276,13 @@ static void present_screen() {
 }
 
 static bool allocate_display_mem() {
+    size_t dmem = sceKernelGetDirectMemorySize();
+    logf("directMemorySize=%zu", dmem);
+
     int rc = sceKernelAllocateDirectMemory(0,
-                                           sceKernelGetDirectMemorySize(),
+                                           0,
                                            g_fbSize,
-                                           0x1000,
+                                           FB_ALIGN,
                                            3,
                                            &g_directMemOff);
     logf("allocateDirectMemory rc=%d off=%lld", rc, (long long)g_directMemOff);
@@ -289,7 +294,7 @@ static bool allocate_display_mem() {
                                   0x33,
                                   0,
                                   g_directMemOff,
-                                  0x1000);
+                                  FB_ALIGN);
     logf("mapDirectMemory rc=%d p=%p", rc, p);
     if (rc < 0 || !p) return false;
 
@@ -313,7 +318,7 @@ static void init_video() {
 
     OrbisVideoOutBufferAttribute attr;
     memset(&attr, 0, sizeof(attr));
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 0, 0, FB_W, FB_H, FB_W);
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, 0, FB_W, FB_H, FB_W);
 
     void* bufs[1] = { (void*)g_fb };
     int rc = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
@@ -773,10 +778,10 @@ static std::string detect_ip() {
 
 int main() {
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6.05 boot ===\n"); fclose(bf); }
+    if (bf) { fprintf(bf, "=== v6.06 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v6.05 start ===");
+    logf("=== Dark Zone Photo Bridge v6.06 start ===");
 
     init_video();
 
@@ -796,7 +801,8 @@ int main() {
         sendNotification(g_url.c_str());
     }
 
-    int pad = scePadOpen(0xFF, 0, 0, nullptr);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_PAD);
+    int pad = scePadOpen(ORBIS_VIDEO_USER_MAIN, 0, 0, nullptr);
     logf("pad=%d", pad);
 
     bool run = true;
@@ -842,11 +848,11 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 6.05
+VERSION    := 6.06
 TITLE_ID   := DARK00004
 CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
-LIBS := -lc -lkernel -lScePad -lSceNet -lSceVideoOut -lc++ -lc++abi
+LIBS := -lc -lkernel -lScePad -lSceNet -lSceVideoOut -lSceSysmodule -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
 
 TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
@@ -1255,7 +1261,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6.05</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6.06</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
