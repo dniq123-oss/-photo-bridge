@@ -87,16 +87,17 @@ extern "C" {
 static int         g_srv = -1;
 static std::string g_mode = "idle";
 
-// ─── framebuffer
-static uint32_t g_fbStorage[FB_W * FB_H] __attribute__((aligned(4096)));
-static int      g_video = -1;
-static int      g_videoOk = 0;
-static int      g_dirty = 1;
+// ─── framebuffer (direct memory)
+static uint32_t* g_fb = nullptr;
+static size_t    g_fbSize = (size_t)FB_W * FB_H * 4;
+static int       g_video = -1;
+static int       g_videoOk = 0;
+static int       g_dirty = 1;
 
 // ─── qr
-static uint8_t  g_qr[qrcodegen_BUFFER_LEN_MAX];
-static int      g_qrSize = 0;
-static bool     g_qrOk = false;
+static uint8_t   g_qr[qrcodegen_BUFFER_LEN_MAX];
+static int       g_qrSize = 0;
+static bool      g_qrOk = false;
 static std::string g_url;
 
 static inline uint32_t col(uint8_t r, uint8_t g, uint8_t b) {
@@ -171,13 +172,13 @@ static void set_mode(const char* m) {
 
 // ─── framebuffer drawing
 static void fillRect(int x, int y, int w, int h, uint32_t color) {
-    if (!g_videoOk) return;
+    if (!g_videoOk || !g_fb) return;
     int x0 = x < 0 ? 0 : x;
     int y0 = y < 0 ? 0 : y;
     int x1 = x + w; if (x1 > FB_W) x1 = FB_W;
     int y1 = y + h; if (y1 > FB_H) y1 = FB_H;
     for (int yy = y0; yy < y1; ++yy) {
-        uint32_t* row = g_fbStorage + (size_t)yy * FB_W;
+        uint32_t* row = g_fb + (size_t)yy * FB_W;
         for (int xx = x0; xx < x1; ++xx) row[xx] = color;
     }
 }
@@ -202,12 +203,11 @@ static void drawTextCentered(const char* s, int y, int scale, uint32_t color) {
     int x = (FB_W - w) / 2;
     for (int i = 0; i < len; ++i) {
         drawChar(x + i * 8 * scale, y, s[i], scale, color);
-        // small spacing is inherent: 8px cell includes gap
     }
 }
 
 static void render_screen() {
-    if (!g_videoOk) return;
+    if (!g_videoOk || !g_fb) return;
 
     // gradient background
     for (int y = 0; y < FB_H; ++y) {
@@ -216,7 +216,7 @@ static void render_screen() {
         int g = (int)(13 + (6 - 13) * t);
         int b = (int)(58 + (24 - 58) * t);
         uint32_t c = col((uint8_t)r, (uint8_t)g, (uint8_t)b);
-        uint32_t* row = g_fbStorage + (size_t)y * FB_W;
+        uint32_t* row = g_fb + (size_t)y * FB_W;
         for (int x = 0; x < FB_W; ++x) row[x] = c;
     }
 
@@ -273,17 +273,28 @@ static void init_video() {
     logf("video open=%d", g_video);
     if (g_video < 0) return;
 
+    void *fb = nullptr;
+    int r = sceKernelAllocateMainDirectMemory(g_fbSize, 0x1000, 1, &fb);
+    logf("alloc direct=%d fb=%p", r, fb);
+    if (r < 0 || !fb) {
+        sceVideoOutClose(g_video);
+        g_video = -1;
+        return;
+    }
+    g_fb = (uint32_t*)fb;
+    memset(g_fb, 0, g_fbSize);
+
     OrbisVideoOutBufferAttribute attr;
     memset(&attr, 0, sizeof(attr));
-    // pixelFormat 0x80000000 = A8B8G8R8, aspect 1 = 16:9
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, FB_W, FB_H, FB_W);
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, FB_W, FB_H, FB_W, 0);
 
-    void* bufs[1] = { (void*)g_fbStorage };
-    int r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
+    void* bufs[1] = { (void*)g_fb };
+    r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
     logf("register buffers=%d", r);
     if (r < 0) {
         sceVideoOutClose(g_video);
         g_video = -1;
+        g_fb = nullptr;
         return;
     }
     g_videoOk = 1;
@@ -659,7 +670,6 @@ int main() {
     logf("pad=%d", pad);
 
     bool run = true;
-    int ticks = 0;
     while (run) {
         fd_set fs; FD_ZERO(&fs); FD_SET(g_srv, &fs);
         timeval tv{0, 100000};
@@ -673,7 +683,6 @@ int main() {
             present_screen();
             g_dirty = 0;
         }
-        if (++ticks % 5 == 0) present_screen();
 
         if (pad >= 0) {
             OrbisPadData pd{};
@@ -801,7 +810,13 @@ RUN wget -q -O qrcodegen.h https://raw.githubusercontent.com/nayuki/QR-Code-gene
 RUN cat > make_font.py << 'PY_EOF'
 from PIL import Image, ImageDraw, ImageFont
 W, H = 8, 12
-font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf', 10)
+try:
+    font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf', 10)
+except Exception:
+    try:
+        font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 10)
+    except Exception:
+        font = ImageFont.load_default()
 rows_all = []
 for code in range(32, 127):
     ch = chr(code)
