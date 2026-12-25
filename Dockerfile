@@ -86,14 +86,14 @@ static void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-// ─── الإصلاح: الحقول الصحيحة لـ OrbisNotificationRequest في OpenOrbis
+// ─── الإصلاح: نستخدم memset فقط، بدون type / magic / messageType
 static void sendNotification(const char* msg) {
     OrbisNotificationRequest req;
     memset(&req, 0, sizeof(req));
-    req.type = (OrbisNotificationRequestType)0;   // NotificationRequest
-    strncpy(req.message, msg, sizeof(req.message) - 1);
-    req.message[sizeof(req.message) - 1] = 0;
-    req.messageLength = (int32_t)strlen(req.message);
+    size_t n = strlen(msg);
+    if (n > 1023) n = 1023;
+    memcpy(req.message, msg, n);
+    req.messageLength = (int32_t)n;
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
@@ -389,14 +389,13 @@ static bool start_server() {
     return true;
 }
 
-// بدون netdb.h / inet_ntop — نستخدم UDP connect trick ونسجّل البايتات يدوياً
 static std::string detect_ip() {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s >= 0) {
         sockaddr_in target{};
         target.sin_family = AF_INET;
         target.sin_port = htons(53);
-        target.sin_addr.s_addr = 0x08080808; // 8.8.8.8 symmetric
+        target.sin_addr.s_addr = 0x08080808;
         if (connect(s, (sockaddr*)&target, sizeof(target)) == 0) {
             sockaddr_in local{};
             socklen_t len = sizeof(local);
