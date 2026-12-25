@@ -87,12 +87,12 @@ extern "C" {
 static int         g_srv = -1;
 static std::string g_mode = "idle";
 
-static uint32_t g_fbStorage[FB_W * FB_H] __attribute__((aligned(0x1000)));
 static uint32_t* g_fb = nullptr;
 static size_t    g_fbSize = (size_t)FB_W * FB_H * 4;
 static int       g_video = -1;
 static int       g_videoOk = 0;
 static int       g_dirty = 1;
+static off_t     g_directMemOff = 0;
 
 static uint8_t   g_qr[qrcodegen_BUFFER_LEN_MAX];
 static int       g_qrSize = 0;
@@ -321,55 +321,61 @@ static void present_screen() {
     if (g_videoOk) sceVideoOutSubmitFlip(g_video, 0, 0, 0);
 }
 
-static void try_register(int tiling, void* buf) {
-    OrbisVideoOutBufferAttribute attr;
-    memset(&attr, 0, sizeof(attr));
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, (uint32_t)tiling, 1, FB_W, FB_H, FB_W);
-    void* bufs[1] = { buf };
-    int r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
-    logf("regbuf tiling=%d buf=%p -> %d", tiling, buf, r);
-    if (r >= 0) {
-        g_fb = (uint32_t*)buf;
-        g_videoOk = 1;
-    }
+static bool allocate_display_mem() {
+    int rc = sceKernelAllocateDirectMemory(0,
+                                           sceKernelGetDirectMemorySize(),
+                                           g_fbSize,
+                                           0x200000,
+                                           3,
+                                           &g_directMemOff);
+    logf("allocateDirectMemory rc=%d off=%lld", rc, (long long)g_directMemOff);
+    if (rc < 0) return false;
+
+    void* p = nullptr;
+    rc = sceKernelMapDirectMemory(&p,
+                                  g_fbSize,
+                                  3,
+                                  0,
+                                  g_directMemOff,
+                                  0x200000);
+    logf("mapDirectMemory rc=%d p=%p", rc, p);
+    if (rc < 0 || !p) return false;
+
+    g_fb = (uint32_t*)p;
+    memset(g_fb, 0, g_fbSize);
+    return true;
 }
 
 static void init_video() {
-    int handles[3] = { 0, 255, -1 };
-    for (int i = 0; i < 3 && g_video < 0; ++i) {
-        int r = sceVideoOutOpen(handles[i], 0, 0, nullptr);
-        logf("videoOutOpen(%d) = %d", handles[i], r);
-        if (r >= 0) g_video = r;
-    }
-    if (g_video < 0) { logf("video: no handle"); return; }
+    g_video = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
+    logf("videoOutOpen rc=%d", g_video);
+    if (g_video < 0) return;
 
-    memset(g_fbStorage, 0, g_fbSize);
-    try_register(0, g_fbStorage);
-    if (g_videoOk) { logf("video: static linear ok"); return; }
-
-    try_register(1, g_fbStorage);
-    if (g_videoOk) { logf("video: static tiled ok"); return; }
-
-    off_t phys = 0;
-    int r = sceKernelAllocateMainDirectMemory(g_fbSize, 0x1000, 3, (off_t)&phys);
-    logf("allocMainDirect=%d phys=0x%llx", r, (unsigned long long)phys);
-    if (r == 0) {
-        void* p = nullptr;
-        r = sceKernelMapDirectMemory(&p, g_fbSize, 3, 0, phys, 0x1000);
-        logf("mapDirect=%d p=%p", r, p);
-        if (r == 0 && p) {
-            memset(p, 0, g_fbSize);
-            try_register(0, p);
-            if (!g_videoOk) try_register(1, p);
-        }
-    }
-
-    if (!g_videoOk) {
-        logf("video: FAILED all attempts");
-        g_fb = nullptr;
+    if (!allocate_display_mem()) {
         sceVideoOutClose(g_video);
         g_video = -1;
+        return;
     }
+
+    sceVideoOutSetFlipRate(g_video, 0);
+
+    OrbisVideoOutBufferAttribute attr;
+    memset(&attr, 0, sizeof(attr));
+    // format 0x80000000 (A8R8G8B8_SRGB), tiling 1, aspect 0, width, height, pitch
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, 0, FB_W, FB_H, FB_W);
+
+    void* bufs[1] = { (void*)g_fb };
+    int rc = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
+    logf("registerBuffers rc=%d", rc);
+    if (rc < 0) {
+        sceVideoOutClose(g_video);
+        g_video = -1;
+        g_fb = nullptr;
+        return;
+    }
+
+    g_videoOk = 1;
+    logf("video ready: %dx%d", FB_W, FB_H);
 }
 
 static void build_qr(const std::string& url) {
@@ -715,10 +721,10 @@ static std::string detect_ip() {
 
 int main() {
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6.02 boot ===\n"); fclose(bf); }
+    if (bf) { fprintf(bf, "=== v6.03 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v6.02 start ===");
+    logf("=== Dark Zone Photo Bridge v6.03 start ===");
 
     init_video();
 
@@ -785,7 +791,7 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 6.02
+VERSION    := 6.03
 TITLE_ID   := DARK00004
 CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
@@ -1198,7 +1204,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6.02</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6.03</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
