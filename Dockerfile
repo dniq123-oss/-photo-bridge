@@ -2,7 +2,7 @@ FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang lld make git wget ca-certificates python3 python3-pil zip xxd \
+    clang lld make git wget curl ca-certificates python3 python3-pil zip xxd \
     libssl3 libicu70 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
@@ -67,6 +67,7 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <algorithm>
 
 #include "icon_data.h"
+#include "bg_data.h"
 
 #define PHOTOS_DIR "/data/photos"
 #define LOG_FILE   "/data/photo_bridge.log"
@@ -105,7 +106,7 @@ h1{font-size:24px;margin:0 0 4px;color:#fff;font-weight:800;letter-spacing:.5px;
 .modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:rgba(21,12,46,.85);color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px;backdrop-filter:blur(8px)}
 .modes button .en{font-size:11px;opacity:.7;font-weight:500}
 .modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5);transform:translateY(-1px)}
-#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;backdrop-filter:blur(8px)}
+#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s;backdrop-filter:blur(8px)}
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
@@ -419,9 +420,20 @@ static void write_embedded_icon() {
     }
 }
 
+static void write_embedded_bg() {
+    FILE* check = fopen(BG_FILE, "rb");
+    if (check) { fclose(check); return; }
+    FILE* out = fopen(BG_FILE, "wb");
+    if (out) {
+        fwrite(bg_jpg, 1, bg_jpg_len, out);
+        fclose(out);
+    }
+}
+
 int main() {
     mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
     write_embedded_icon();
+    write_embedded_bg();
     logf("=== Dark Zone Photo Bridge start ===");
 
     if (!start_server()) { logf("server start failed"); return 1; }
@@ -525,7 +537,7 @@ eboot.bin: $(OBJS)
 >$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
 >$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
 
-$(INTDIR)/main.o: main.cpp icon_data.h
+$(INTDIR)/main.o: main.cpp icon_data.h bg_data.h
 >$(CCX) $(CXXFLAGS) -o $@ $<
 MK_EOF
 
@@ -555,45 +567,63 @@ RUN mkdir -p sce_sys/about && \
     xxd -i sce_sys/icon0.png > icon_data.h && \
     head -2 icon_data.h
 
-# ─────────────────────────────── background: download → convert → embed
+# ─────────────────────────────── background: try download, else procedural
+RUN cat > make_bg.py << 'BG_EOF'
+import os
+from PIL import Image, ImageDraw, ImageFont
+
+def load_valid(path):
+    try:
+        im = Image.open(path); im.verify()
+        return Image.open(path).convert('RGB')
+    except Exception:
+        return None
+
+im = None
+for p in ['/app/bg.png','/app/bg.jpg','/app/bg.jpeg','/app/background.png','/app/background.jpg','/app/bg_download.png']:
+    if os.path.isfile(p):
+        im = load_valid(p)
+        if im is not None:
+            print('using image file:', p)
+            break
+
+if im is None:
+    print('no valid image — generating procedural Dark Zone background')
+    W,H = 1280,720
+    im = Image.new('RGB', (W,H), (0,0,0))
+    d = ImageDraw.Draw(im)
+    for i in range(-10, 40):
+        x = i*90
+        shade = 12 + (i % 6) * 7
+        d.polygon([(x, H), (x+130, H), (x+420, 0), (x+290, 0)], fill=(shade, shade, shade))
+    # vignette
+    vg = Image.new('L', (W,H), 0)
+    vd = ImageDraw.Draw(vg)
+    vd.ellipse([-W//3,-H//2,W+W//3,H+H//2], fill=180)
+    vg = Image.eval(vg, lambda v: 255 - v)
+    black = Image.new('RGB', (W,H), (0,0,0))
+    im = Image.composite(im, black, vg)
+    d = ImageDraw.Draw(im)
+    try:
+        f1 = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 130)
+        f2 = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 74)
+    except Exception:
+        f1 = f2 = ImageFont.load_default()
+    d.text((W//2, H//2 - 60), 'DARK', fill=(240,240,240), font=f1, anchor='mm')
+    d.text((W//2, H//2 + 90), 'zone', fill=(180,180,180), font=f2, anchor='mm')
+
+im.thumbnail((1280, 1280))
+im.save('/app/bg_used.jpg', 'JPEG', quality=82)
+print('bg_used saved', im.size)
+BG_EOF
+
 RUN set -eux; \
-    wget -q -O /app/bg_src.png \
-      "https://plain-eeur-prod-public.komododecks.com/202612/25/QUFKu3eyVD590YLtFbqzJ/image.png"; \
-    python3 -c "from PIL import Image; im=Image.open('/app/bg_src.png').convert('RGB'); im.thumbnail((1280,1280)); im.save('/app/bg_used.jpg','JPEG',quality=80); print('bg_used:', im.size)"; \
+    curl -fL --max-time 45 -A "Mozilla/5.0" -o /app/bg_download.png \
+        "https://plain-eeur-prod-public.komododecks.com/202612/25/QUFKu3eyVD590YLtFbqzJ/image.png" \
+        || echo "URL download failed — will fall back"; \
+    python3 /app/make_bg.py; \
     xxd -i -n bg_jpg /app/bg_used.jpg > /app/bg_data.h; \
     head -2 /app/bg_data.h
-
-# ─────────────────────────────── patch main.cpp for bg endpoint + CSS
-RUN python3 - << 'PY_EOF'
-s = open('main.cpp').read()
-
-s = s.replace('#include "icon_data.h"',
-'''#include "icon_data.h"
-extern unsigned char bg_jpg[];
-extern unsigned int bg_jpg_len;''')
-
-s = s.replace('static void write_embedded_icon() {',
-'''static void write_embedded_bg() {
-    FILE* check = fopen(BG_FILE, "rb");
-    if (check) { fclose(check); return; }
-    FILE* out = fopen(BG_FILE, "wb");
-    if (out) {
-        fwrite(bg_jpg, 1, bg_jpg_len, out);
-        fclose(out);
-    }
-}
-
-static void write_embedded_icon() {''')
-
-s = s.replace('    write_embedded_icon();\n', '    write_embedded_icon();\n    write_embedded_bg();\n')
-
-old_bg = 'background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%)'
-new_bg = 'background:linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7)),url("/bg") center/cover no-repeat fixed'
-s = s.replace(old_bg, new_bg)
-
-open('main.cpp','w').write(s)
-print('main.cpp patched OK')
-PY_EOF
 
 # ─────────────────────────────── build pkg
 RUN make -j
