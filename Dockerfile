@@ -87,7 +87,6 @@ extern "C" {
 static int         g_srv = -1;
 static std::string g_mode = "idle";
 
-// ─── framebuffer (static, page aligned)
 static uint32_t g_fbStorage[FB_W * FB_H] __attribute__((aligned(0x1000)));
 static uint32_t* g_fb = nullptr;
 static size_t    g_fbSize = (size_t)FB_W * FB_H * 4;
@@ -95,7 +94,6 @@ static int       g_video = -1;
 static int       g_videoOk = 0;
 static int       g_dirty = 1;
 
-// ─── qr
 static uint8_t   g_qr[qrcodegen_BUFFER_LEN_MAX];
 static int       g_qrSize = 0;
 static bool      g_qrOk = false;
@@ -171,7 +169,6 @@ static void set_mode(const char* m) {
     }
 }
 
-// ─── framebuffer drawing
 static void fillRect(int x, int y, int w, int h, uint32_t color) {
     if (!g_videoOk || !g_fb) return;
     int x0 = x < 0 ? 0 : x;
@@ -204,6 +201,62 @@ static void drawTextCentered(const char* s, int y, int scale, uint32_t color) {
     int x = (FB_W - w) / 2;
     for (int i = 0; i < len; ++i) {
         drawChar(x + i * 8 * scale, y, s[i], scale, color);
+    }
+}
+
+static void draw_glitch_splash(int frame) {
+    if (!g_videoOk || !g_fb) return;
+
+    uint8_t br = (uint8_t)(9 + (frame % 4));
+    for (int y = 0; y < FB_H; ++y) {
+        uint32_t c = col(br, 6, 24);
+        uint32_t* row = g_fb + (size_t)y * FB_W;
+        for (int x = 0; x < FB_W; ++x) row[x] = c;
+    }
+
+    const char* t = "DARK ZONE";
+    int len = 9;
+    int scale = 14;
+    int w = len * 8 * scale;
+    int x0 = (FB_W - w) / 2;
+    int y0 = FB_H / 2 - (12 * scale) / 2;
+
+    for (int i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)t[i];
+        const unsigned char* glyph = font8x12[c - 32];
+        for (int ry = 0; ry < 12; ++ry) {
+            unsigned char bits = glyph[ry];
+            int shift = 0;
+            if (((frame * 7 + i * 3 + ry * 5) % 11) == 0) {
+                shift = (((frame + i + ry) % 3) - 1) * scale * 2;
+            }
+            for (int rx = 0; rx < 8; ++rx) {
+                if (bits & (1u << (7 - rx))) {
+                    uint32_t color = col(212, 168, 255);
+                    if (((frame + i + ry) % 23) == 0) color = col(255, 60, 200);
+                    else if (((frame + i + ry) % 19) == 0) color = col(60, 220, 255);
+                    fillRect(x0 + i * 8 * scale + rx * scale + shift,
+                             y0 + ry * scale, scale, scale, color);
+                }
+            }
+        }
+    }
+
+    for (int y = 0; y < FB_H; y += 3) {
+        uint32_t* row = g_fb + (size_t)y * FB_W;
+        for (int x = 0; x < FB_W; ++x) {
+            uint32_t p = row[x];
+            uint8_t r = (uint8_t)(p & 0xFF);
+            uint8_t g = (uint8_t)((p >> 8) & 0xFF);
+            uint8_t b = (uint8_t)((p >> 16) & 0xFF);
+            row[x] = col(r >> 1, g >> 1, b >> 1);
+        }
+    }
+
+    int bandY = (frame * 53) % FB_H;
+    for (int y = bandY; y < bandY + 28 && y < FB_H; ++y) {
+        uint32_t* row = g_fb + (size_t)y * FB_W;
+        for (int x = 0; x < FB_W; ++x) row[x] ^= 0x00FFFFFFu;
     }
 }
 
@@ -268,30 +321,55 @@ static void present_screen() {
     if (g_videoOk) sceVideoOutSubmitFlip(g_video, 0, 0, 0);
 }
 
-static void init_video() {
-    g_video = sceVideoOutOpen(0, 0, 0, nullptr);
-    logf("video open=%d", g_video);
-    if (g_video < 0) return;
-
-    g_fb = g_fbStorage;
-    memset(g_fb, 0, g_fbSize);
-
+static void try_register(int tiling, void* buf) {
     OrbisVideoOutBufferAttribute attr;
     memset(&attr, 0, sizeof(attr));
-    // signature: (attr, pixelFormat, tilingMode, aspectRatio, width, height, pitchInPixel)
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, 1, FB_W, FB_H, FB_W);
-
-    void* bufs[1] = { (void*)g_fb };
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, (uint32_t)tiling, 1, FB_W, FB_H, FB_W);
+    void* bufs[1] = { buf };
     int r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
-    logf("register buffers=%d", r);
-    if (r < 0) {
+    logf("regbuf tiling=%d buf=%p -> %d", tiling, buf, r);
+    if (r >= 0) {
+        g_fb = (uint32_t*)buf;
+        g_videoOk = 1;
+    }
+}
+
+static void init_video() {
+    int handles[3] = { 0, 255, -1 };
+    for (int i = 0; i < 3 && g_video < 0; ++i) {
+        int r = sceVideoOutOpen(handles[i], 0, 0, nullptr);
+        logf("videoOutOpen(%d) = %d", handles[i], r);
+        if (r >= 0) g_video = r;
+    }
+    if (g_video < 0) { logf("video: no handle"); return; }
+
+    memset(g_fbStorage, 0, g_fbSize);
+    try_register(0, g_fbStorage);
+    if (g_videoOk) { logf("video: static linear ok"); return; }
+
+    try_register(1, g_fbStorage);
+    if (g_videoOk) { logf("video: static tiled ok"); return; }
+
+    off_t phys = 0;
+    int r = sceKernelAllocateMainDirectMemory(g_fbSize, 0x1000, 3, (off_t)&phys);
+    logf("allocMainDirect=%d phys=0x%llx", r, (unsigned long long)phys);
+    if (r == 0) {
+        void* p = nullptr;
+        r = sceKernelMapDirectMemory(&p, g_fbSize, 3, 0, phys, 0x1000);
+        logf("mapDirect=%d p=%p", r, p);
+        if (r == 0 && p) {
+            memset(p, 0, g_fbSize);
+            try_register(0, p);
+            if (!g_videoOk) try_register(1, p);
+        }
+    }
+
+    if (!g_videoOk) {
+        logf("video: FAILED all attempts");
+        g_fb = nullptr;
         sceVideoOutClose(g_video);
         g_video = -1;
-        g_fb = nullptr;
-        return;
     }
-    g_videoOk = 1;
-    logf("video ready: %dx%d pitch=%d", FB_W, FB_H, FB_W);
 }
 
 static void build_qr(const std::string& url) {
@@ -637,10 +715,10 @@ static std::string detect_ip() {
 
 int main() {
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6.01 boot ===\n"); fclose(bf); }
+    if (bf) { fprintf(bf, "=== v6.02 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v6.01 start ===");
+    logf("=== Dark Zone Photo Bridge v6.02 start ===");
 
     init_video();
 
@@ -653,6 +731,11 @@ int main() {
     build_qr(g_url);
 
     if (g_videoOk) {
+        for (int f = 0; f < 72; ++f) {
+            draw_glitch_splash(f);
+            present_screen();
+            sceKernelUsleep(16666);
+        }
         render_screen();
         present_screen();
         g_dirty = 0;
@@ -702,7 +785,7 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 6.01
+VERSION    := 6.02
 TITLE_ID   := DARK00004
 CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
@@ -1115,7 +1198,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6.01</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6.02</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
