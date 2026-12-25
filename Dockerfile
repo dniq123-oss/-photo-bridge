@@ -278,7 +278,8 @@ static void init_video() {
 
     OrbisVideoOutBufferAttribute attr;
     memset(&attr, 0, sizeof(attr));
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, FB_W, FB_H, FB_W, 0);
+    // signature: (attr, pixelFormat, tilingMode, aspectRatio, width, height, pitchInPixel)
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, 1, FB_W, FB_H, FB_W);
 
     void* bufs[1] = { (void*)g_fb };
     int r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
@@ -290,6 +291,7 @@ static void init_video() {
         return;
     }
     g_videoOk = 1;
+    logf("video ready: %dx%d pitch=%d", FB_W, FB_H, FB_W);
 }
 
 static void build_qr(const std::string& url) {
@@ -635,10 +637,10 @@ static std::string detect_ip() {
 
 int main() {
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6 boot ===\n"); fclose(bf); }
+    if (bf) { fprintf(bf, "=== v6.01 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v6 start ===");
+    logf("=== Dark Zone Photo Bridge v6.01 start ===");
 
     init_video();
 
@@ -700,7 +702,7 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 6.00
+VERSION    := 6.01
 TITLE_ID   := DARK00004
 CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
@@ -1113,7 +1115,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6.01</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
