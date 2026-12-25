@@ -87,7 +87,8 @@ extern "C" {
 static int         g_srv = -1;
 static std::string g_mode = "idle";
 
-// ─── framebuffer (direct memory)
+// ─── framebuffer (static, page aligned)
+static uint32_t g_fbStorage[FB_W * FB_H] __attribute__((aligned(0x1000)));
 static uint32_t* g_fb = nullptr;
 static size_t    g_fbSize = (size_t)FB_W * FB_H * 4;
 static int       g_video = -1;
@@ -209,7 +210,6 @@ static void drawTextCentered(const char* s, int y, int scale, uint32_t color) {
 static void render_screen() {
     if (!g_videoOk || !g_fb) return;
 
-    // gradient background
     for (int y = 0; y < FB_H; ++y) {
         float t = (float)y / (float)(FB_H - 1);
         int r = (int)(26 + (10 - 26) * t);
@@ -273,15 +273,7 @@ static void init_video() {
     logf("video open=%d", g_video);
     if (g_video < 0) return;
 
-    void *fb = nullptr;
-    int r = sceKernelAllocateMainDirectMemory(g_fbSize, 0x1000, 1, &fb);
-    logf("alloc direct=%d fb=%p", r, fb);
-    if (r < 0 || !fb) {
-        sceVideoOutClose(g_video);
-        g_video = -1;
-        return;
-    }
-    g_fb = (uint32_t*)fb;
+    g_fb = g_fbStorage;
     memset(g_fb, 0, g_fbSize);
 
     OrbisVideoOutBufferAttribute attr;
@@ -289,7 +281,7 @@ static void init_video() {
     sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, FB_W, FB_H, FB_W, 0);
 
     void* bufs[1] = { (void*)g_fb };
-    r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
+    int r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
     logf("register buffers=%d", r);
     if (r < 0) {
         sceVideoOutClose(g_video);
