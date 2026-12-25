@@ -2,7 +2,7 @@ FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang lld make git wget curl ca-certificates python3 python3-pil zip xxd \
+    clang lld make git wget ca-certificates python3 python3-pil zip xxd \
     libssl3 libicu70 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
@@ -13,6 +13,7 @@ RUN echo "deb http://archive.ubuntu.com/ubuntu focal main" > /etc/apt/sources.li
     rm -rf /var/lib/apt/lists/* && \
     ldconfig
 
+# OpenOrbis PS4 Toolchain v0.5.4
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
@@ -27,6 +28,7 @@ RUN set -eux; \
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
 
+# ─────────────────────────────────────── compat.h
 RUN cat > compat.h << 'H_EOF'
 #pragma once
 #include <sys/time.h>
@@ -42,6 +44,7 @@ int usleep(unsigned int usec);
 #endif
 H_EOF
 
+# ─────────────────────────────────────── main.cpp
 RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
@@ -67,12 +70,10 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <algorithm>
 
 #include "icon_data.h"
-#include "bg_data.h"
 
 #define PHOTOS_DIR "/data/photos"
 #define LOG_FILE   "/data/photo_bridge.log"
 #define ICON_FILE  "/data/icon0.png"
-#define BG_FILE    "/data/bg.jpg"
 #define HTTP_PORT  8080
 
 static int         g_srv = -1;
@@ -92,44 +93,44 @@ static const char UI[] = R"UI(<!doctype html>
 <title>دارك زون — جسر الصور</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7)),url("/bg") center/cover no-repeat fixed;color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
+body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%);color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
 html[lang="en"] body{direction:ltr}
 [data-lang="ar"] .en{display:none}
 [data-lang="en"] .ar{display:none}
 .lang-btn{position:fixed;top:12px;left:12px;background:#150c2e;border:1px solid #2a1f3d;color:#d4a8ff;padding:8px 14px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;z-index:100}
 html[lang="en"] .lang-btn{left:auto;right:12px}
 .header{text-align:center;margin-bottom:20px}
-.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de;background:#fff}
-h1{font-size:24px;margin:0 0 4px;color:#fff;font-weight:800;letter-spacing:.5px;text-shadow:0 2px 8px rgba(0,0,0,.9)}
-.subtitle{color:#d4a8ff;font-size:13px;margin:0;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de}
+h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5px}
+.subtitle{color:#8a7aa8;font-size:13px;margin:0}
 .modes{display:flex;gap:8px;margin-bottom:14px}
-.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:rgba(21,12,46,.85);color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px;backdrop-filter:blur(8px)}
+.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:#150c2e;color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px}
 .modes button .en{font-size:11px;opacity:.7;font-weight:500}
 .modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5);transform:translateY(-1px)}
-#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s;backdrop-filter:blur(8px)}
+#status{padding:14px 16px;border-radius:14px;background:#150c2e;border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s}
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
 .recv .upload{display:block}
 .send .browse{display:block}
 .upload input{display:none}
-.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.15);font-weight:700;transition:all .2s;backdrop-filter:blur(8px)}
-.upload label:active{background:rgba(175,82,222,.35);transform:scale(.98)}
+.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700;transition:all .2s}
+.upload label:active{background:rgba(175,82,222,.25);transform:scale(.98)}
 .upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
-.grid a{display:block;text-decoration:none;color:#e8e0f5;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;transition:all .2s;backdrop-filter:blur(8px)}
+.grid a{display:block;text-decoration:none;color:#e8e0f5;background:#150c2e;border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;transition:all .2s}
 .grid a:active{transform:scale(.96);border-color:#af52de}
 .grid img{width:100%;height:120px;object-fit:cover;display:block}
 .grid span{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8}
-.empty{grid-column:1/-1;text-align:center;padding:48px 20px;color:#b8a8d8;font-size:14px;background:rgba(21,12,46,.85);border:1px dashed #2a1f3d;border-radius:14px;backdrop-filter:blur(8px)}
-.qr-section{background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center;backdrop-filter:blur(8px)}
+.empty{grid-column:1/-1;text-align:center;padding:48px 20px;color:#6a5a88;font-size:14px;background:#150c2e;border:1px dashed #2a1f3d;border-radius:14px}
+.qr-section{background:#150c2e;border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center}
 .qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
 .qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
-.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#d4a8ff;font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
 .footer p{margin:4px 0}
-.brand-footer{font-weight:800;color:#fff;letter-spacing:1px;font-size:13px;margin-bottom:6px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+.brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
 </style>
 <button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
 <div id="root">
@@ -171,7 +172,10 @@ function applyLang(l){
   localStorage.setItem('lang',l);
   document.querySelector('.lang-btn').textContent=l==='ar'?'🌐 EN':'🌐 ع';
 }
-function toggleLang(){ applyLang(document.documentElement.lang==='ar'?'en':'ar'); }
+function toggleLang(){
+  const cur=document.documentElement.lang;
+  applyLang(cur==='ar'?'en':'ar');
+}
 applyLang(localStorage.getItem('lang')||'ar');
 async function setMode(m){await fetch('/mode?m='+m,{method:'POST'});poll()}
 function statusMsg(mode){
@@ -230,6 +234,8 @@ if(window.qrcode){
     qr.make();
     $('#qrcode').innerHTML=qr.createImgTag(4,8);
   }catch(e){$('#qrcode').innerHTML='<p>QR error</p>'}
+}else{
+  $('#qrcode').innerHTML='<p>QR lib not loaded</p>';
 }
 poll();setInterval(poll,1000);
 </script></html>)UI";
@@ -323,9 +329,6 @@ static void handle(int fd) {
     else if (method=="GET" && target=="/logo") {
         serve_file_bytes(fd, ICON_FILE, "image/png");
     }
-    else if (method=="GET" && target=="/bg") {
-        serve_file_bytes(fd, BG_FILE, "image/jpeg");
-    }
     else if (method=="GET" && target=="/file") {
         auto n = safe_name(urldec(qget(query,"name")));
         std::string p = std::string(PHOTOS_DIR)+"/"+n;
@@ -384,11 +387,13 @@ static std::string detect_ip() {
         target.sin_port = htons(53);
         inet_pton(AF_INET, "8.8.8.8", &target.sin_addr);
         if (connect(s, (sockaddr*)&target, sizeof(target)) == 0) {
-            sockaddr_in local{}; socklen_t len = sizeof(local);
+            sockaddr_in local{};
+            socklen_t len = sizeof(local);
             if (getsockname(s, (sockaddr*)&local, &len) == 0) {
                 char buf[32];
                 if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
-                    close(s); return std::string(buf);
+                    close(s);
+                    return std::string(buf);
                 }
             }
         }
@@ -396,13 +401,15 @@ static std::string detect_ip() {
     }
     char hostname[256] = {0};
     if (gethostname(hostname, sizeof(hostname)) == 0 && hostname[0]) {
-        addrinfo hints{}; hints.ai_family = AF_INET;
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
         addrinfo* res = nullptr;
         if (getaddrinfo(hostname, nullptr, &hints, &res) == 0 && res) {
             sockaddr_in* sin = (sockaddr_in*)res->ai_addr;
             char buf[32];
             if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
-                freeaddrinfo(res); return std::string(buf);
+                freeaddrinfo(res);
+                return std::string(buf);
             }
             freeaddrinfo(res);
         }
@@ -420,20 +427,9 @@ static void write_embedded_icon() {
     }
 }
 
-static void write_embedded_bg() {
-    FILE* check = fopen(BG_FILE, "rb");
-    if (check) { fclose(check); return; }
-    FILE* out = fopen(BG_FILE, "wb");
-    if (out) {
-        fwrite(bg_jpg, 1, bg_jpg_len, out);
-        fclose(out);
-    }
-}
-
 int main() {
     mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
     write_embedded_icon();
-    write_embedded_bg();
     logf("=== Dark Zone Photo Bridge start ===");
 
     if (!start_server()) { logf("server start failed"); return 1; }
@@ -475,6 +471,7 @@ int main() {
 }
 CPP_EOF
 
+# ─────────────────────────────────────── Makefile
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
@@ -537,10 +534,11 @@ eboot.bin: $(OBJS)
 >$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
 >$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
 
-$(INTDIR)/main.o: main.cpp icon_data.h bg_data.h
+$(INTDIR)/main.o: main.cpp icon_data.h
 >$(CCX) $(CXXFLAGS) -o $@ $<
 MK_EOF
 
+# ─────────────────────────────────────── icon0.png + icon_data.h
 RUN cat > make_icon.py << 'PY_EOF'
 from PIL import Image, ImageDraw, ImageFont
 img = Image.new('RGB', (512, 512), (15, 8, 35))
@@ -567,68 +565,10 @@ RUN mkdir -p sce_sys/about && \
     xxd -i sce_sys/icon0.png > icon_data.h && \
     head -2 icon_data.h
 
-# ─────────────────────────────── background: try download, else procedural
-RUN cat > make_bg.py << 'BG_EOF'
-import os
-from PIL import Image, ImageDraw, ImageFont
-
-def load_valid(path):
-    try:
-        im = Image.open(path); im.verify()
-        return Image.open(path).convert('RGB')
-    except Exception:
-        return None
-
-im = None
-for p in ['/app/bg.png','/app/bg.jpg','/app/bg.jpeg','/app/background.png','/app/background.jpg','/app/bg_download.png']:
-    if os.path.isfile(p):
-        im = load_valid(p)
-        if im is not None:
-            print('using image file:', p)
-            break
-
-if im is None:
-    print('no valid image — generating procedural Dark Zone background')
-    W,H = 1280,720
-    im = Image.new('RGB', (W,H), (0,0,0))
-    d = ImageDraw.Draw(im)
-    for i in range(-10, 40):
-        x = i*90
-        shade = 12 + (i % 6) * 7
-        d.polygon([(x, H), (x+130, H), (x+420, 0), (x+290, 0)], fill=(shade, shade, shade))
-    # vignette
-    vg = Image.new('L', (W,H), 0)
-    vd = ImageDraw.Draw(vg)
-    vd.ellipse([-W//3,-H//2,W+W//3,H+H//2], fill=180)
-    vg = Image.eval(vg, lambda v: 255 - v)
-    black = Image.new('RGB', (W,H), (0,0,0))
-    im = Image.composite(im, black, vg)
-    d = ImageDraw.Draw(im)
-    try:
-        f1 = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 130)
-        f2 = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 74)
-    except Exception:
-        f1 = f2 = ImageFont.load_default()
-    d.text((W//2, H//2 - 60), 'DARK', fill=(240,240,240), font=f1, anchor='mm')
-    d.text((W//2, H//2 + 90), 'zone', fill=(180,180,180), font=f2, anchor='mm')
-
-im.thumbnail((1280, 1280))
-im.save('/app/bg_used.jpg', 'JPEG', quality=82)
-print('bg_used saved', im.size)
-BG_EOF
-
-RUN set -eux; \
-    curl -fL --max-time 45 -A "Mozilla/5.0" -o /app/bg_download.png \
-        "https://plain-eeur-prod-public.komododecks.com/202612/25/QUFKu3eyVD590YLtFbqzJ/image.png" \
-        || echo "URL download failed — will fall back"; \
-    python3 /app/make_bg.py; \
-    xxd -i -n bg_jpg /app/bg_used.jpg > /app/bg_data.h; \
-    head -2 /app/bg_data.h
-
-# ─────────────────────────────── build pkg
+# ─────────────────────────────────────── build pkg
 RUN make -j
 
-# ─────────────────────────────── preview generator
+# ─────────────────────────────────────── preview generator
 RUN cat > make_preview.py << 'PY_EOF'
 import base64, io, os
 from PIL import Image, ImageDraw, ImageFont
@@ -647,7 +587,8 @@ for i,(rgb,label) in enumerate(cols, 1):
     im = Image.new('RGB', (360,360), rgb)
     d = ImageDraw.Draw(im)
     d.text((180,180), label, fill='white', anchor='mm', font=load_font(52))
-    im.save(f'/app/preview_imgs/photo_{i}.jpg', 'JPEG', quality=75)
+    jp = f'/app/preview_imgs/photo_{i}.jpg'
+    im.save(jp, 'JPEG', quality=75)
     buf = io.BytesIO(); im.save(buf, 'JPEG', quality=75)
     b64s.append('data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode())
 
@@ -658,50 +599,47 @@ ld.text((128,128), 'DZ', fill=(212,168,255), font=load_font(110), anchor='mm')
 lbuf = io.BytesIO(); logo.save(lbuf, 'PNG')
 logo_b64 = 'data:image/png;base64,' + base64.b64encode(lbuf.getvalue()).decode()
 
-bg_im = Image.open('/app/bg_used.jpg')
-bg_im.thumbnail((1280,1280))
-bbuf = io.BytesIO()
-bg_im.save(bbuf, 'JPEG', quality=80)
-bg_b64 = 'data:image/jpeg;base64,' + base64.b64encode(bbuf.getvalue()).decode()
-
 TEMPLATE = r'''<!doctype html>
 <html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>دارك زون — معاينة</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7)),url(__BG__) center/cover no-repeat fixed;color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
+body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%);color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
 html[lang="en"] body{direction:ltr}
 [data-lang="ar"] .en{display:none}
 [data-lang="en"] .ar{display:none}
 .lang-btn{position:fixed;top:12px;left:12px;background:#150c2e;border:1px solid #2a1f3d;color:#d4a8ff;padding:8px 14px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;z-index:100}
 html[lang="en"] .lang-btn{left:auto;right:12px}
 .header{text-align:center;margin-bottom:20px}
-.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de;background:#fff}
-h1{font-size:24px;margin:0 0 4px;color:#fff;font-weight:800;letter-spacing:.5px;text-shadow:0 2px 8px rgba(0,0,0,.9)}
-.subtitle{color:#d4a8ff;font-size:13px;margin:0;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de}
+h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5px}
+.subtitle{color:#8a7aa8;font-size:13px;margin:0}
 .modes{display:flex;gap:8px;margin-bottom:14px}
-.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:rgba(21,12,46,.85);color:#b8a8d8;cursor:pointer;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:4px;backdrop-filter:blur(8px)}
-.modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5)}
-#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;backdrop-filter:blur(8px)}
+.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:#150c2e;color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px}
+.modes button .en{font-size:11px;opacity:.7;font-weight:500}
+.modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5);transform:translateY(-1px)}
+#status{padding:14px 16px;border-radius:14px;background:#150c2e;border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s}
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
 .recv .upload{display:block}
 .send .browse{display:block}
 .upload input{display:none}
-.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.15);font-weight:700;backdrop-filter:blur(8px)}
+.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700}
+.upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
-.grid a{display:block;text-decoration:none;color:#e8e0f5;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;backdrop-filter:blur(8px)}
+.grid a{display:block;text-decoration:none;color:#e8e0f5;background:#150c2e;border:1px solid #2a1f3d;border-radius:10px;overflow:hidden}
 .grid img{width:100%;height:120px;object-fit:cover;display:block}
 .grid span{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8}
-.qr-section{background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center;backdrop-filter:blur(8px)}
+.qr-section{background:#150c2e;border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center}
 .qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
-#qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px}
+.qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
+#qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
-.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#d4a8ff;font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
 .footer p{margin:4px 0}
-.brand-footer{font-weight:800;color:#fff;letter-spacing:1px;font-size:13px;margin-bottom:6px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+.brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
 .preview-badge{display:inline-block;background:#af52de;color:#fff;padding:4px 12px;border-radius:12px;font-size:11px;font-weight:700;margin-bottom:8px}
 </style>
 <button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
@@ -715,11 +653,14 @@ h1{font-size:24px;margin:0 0 4px;color:#fff;font-weight:800;letter-spacing:.5px;
   <div class="modes">
     <button data-mode="recv"><span class="ar">📥 استقبال</span><span class="en">📥 Receive</span></button>
     <button data-mode="idle"><span class="ar">⏸️ إيقاف</span><span class="en">⏸️ Stop</span></button>
-    <button data-mode="send" class="active"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
+    <button data-mode="send"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
   </div>
   <div id="status"></div>
   <div class="upload">
-    <label for="file"><span class="ar">📸 اضغط هنا لاختيار صور من هاتفك</span><span class="en">📸 Tap to pick photos from your phone</span></label>
+    <label for="file">
+      <span class="ar">📸 اضغط هنا لاختيار صور من هاتفك</span>
+      <span class="en">📸 Tap to pick photos from your phone</span>
+    </label>
     <input id="file" type="file" accept="image/*" multiple>
   </div>
   <div class="browse"><div id="grid" class="grid">
@@ -777,6 +718,8 @@ if(window.qrcode){
     qr.make();
     $('#qrcode').innerHTML=qr.createImgTag(4,8);
   }catch(e){$('#qrcode').innerHTML='<p>QR error</p>'}
+}else{
+  $('#qrcode').innerHTML='<p>QR lib not loaded</p>';
 }
 </script></html>'''
 
@@ -784,8 +727,7 @@ html = (TEMPLATE
     .replace('__LOGO__', logo_b64)
     .replace('__P1__', b64s[0])
     .replace('__P2__', b64s[1])
-    .replace('__P3__', b64s[2])
-    .replace('__BG__', bg_b64))
+    .replace('__P3__', b64s[2]))
 with open('/app/preview.html','w',encoding='utf-8') as f:
     f.write(html)
 print('preview.html written:', os.path.getsize('/app/preview.html'))
@@ -798,6 +740,7 @@ RUN set -eux; \
     zip -j /app/preview.zip /app/preview.html /app/preview_imgs/photo_1.jpg /app/preview_imgs/photo_2.jpg /app/preview_imgs/photo_3.jpg; \
     ls -la /app/preview.zip /app/preview.html
 
+# ─────────────────────────────────────── server.py
 RUN cat > server.py << 'PY_EOF'
 import http.server, socketserver, os, urllib.parse
 
