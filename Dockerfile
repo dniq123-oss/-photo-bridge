@@ -86,14 +86,13 @@ static void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-// ─── الإصلاح: نستخدم memset فقط، بدون type / magic / messageType
+// ─── إصلاح: OpenOrbis v0.5.4 ما فيه عضو messageLength — الـ memset كافي
 static void sendNotification(const char* msg) {
     OrbisNotificationRequest req;
     memset(&req, 0, sizeof(req));
     size_t n = strlen(msg);
     if (n > 1023) n = 1023;
     memcpy(req.message, msg, n);
-    req.messageLength = (int32_t)n;
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
