@@ -562,6 +562,7 @@ all: darkzone.pkg
 
 darkzone.pkg: pkg.gp4
 >$(PKGTOOL) pkg_build $< .
+>mv $(CONTENT_ID).pkg darkzone.pkg
 
 pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx
 >$(GP4) -out $@ --content-id=$(CONTENT_ID) --files "$^"
@@ -654,6 +655,8 @@ RUN make -j
 
 # ─────────────────────────────────────── verify inner PFS contents
 RUN set -eux; \
+    ls -la /app/*.pkg /app/pkg.gp4 2>&1 || true; \
+    test -f darkzone.pkg; \
     rm -rf /tmp/pkgcheck; mkdir -p /tmp/pkgcheck; \
     /opt/orbis/bin/linux/PkgTool.Core pkg_extract darkzone.pkg /tmp/pkgcheck; \
     find /tmp/pkgcheck -type f | sort; \
