@@ -86,7 +86,7 @@ static void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-// ─── إصلاح: OpenOrbis v0.5.4 ما فيه عضو messageLength — الـ memset كافي
+// OpenOrbis v0.5.4: no messageLength member — memset handles null terminator
 static void sendNotification(const char* msg) {
     OrbisNotificationRequest req;
     memset(&req, 0, sizeof(req));
@@ -137,6 +137,9 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
+.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px}
+.url-text .label{display:block;font-size:10px;color:#8a7aa8;margin-bottom:4px;font-family:system-ui,sans-serif;letter-spacing:0}
+.url-text .link{color:#d4a8ff;font-weight:700;font-size:14px}
 .footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
 .footer p{margin:4px 0}
 .brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
@@ -165,6 +168,10 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
   <div class="qr-section">
     <h3><span class="ar">رمز QR للاتصال السريع</span><span class="en">Quick-connect QR code</span></h3>
     <div id="qrcode"></div>
+    <div class="url-text" id="urltext">
+      <span class="label"><span class="ar">الرابط</span><span class="en">URL</span></span>
+      <span class="link" id="urllink">—</span>
+    </div>
   </div>
   <div class="footer">
     <div class="brand-footer">DARK ZONE</div>
@@ -236,6 +243,8 @@ $('#file').onchange=async e=>{
   status.textContent=(lang==='en'?`✅ Sent ${done} photos`:`✅ تم إرسال ${done} صورة إلى السوني`);
   e.target.value='';
 };
+// ─── QR + URL text
+$('#urllink').textContent = location.origin;
 if(window.qrcode){
   try{
     var qr=qrcode(0,'M');
@@ -424,7 +433,7 @@ static void write_embedded_icon() {
 int main() {
     mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
     write_embedded_icon();
-    logf("=== Dark Zone Photo Bridge start ===");
+    logf("=== Dark Zone Photo Bridge v2 start ===");
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
@@ -469,9 +478,9 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 1.00
-TITLE_ID   := BREW00091
-CONTENT_ID := IV0000-BREW00091_00-DARKZONE00000001
+VERSION    := 2.00
+TITLE_ID   := BREW00092
+CONTENT_ID := IV0000-BREW00092_00-DARKZONE00000002
 
 LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
@@ -503,9 +512,9 @@ CC := clang
 CCX := clang++
 LD := ld.lld
 
-all: $(CONTENT_ID).pkg
+all: darkzone.pkg
 
-$(CONTENT_ID).pkg: pkg.gp4
+darkzone.pkg: pkg.gp4
 >$(PKGTOOL) pkg_build $< .
 
 pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png
@@ -645,6 +654,9 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
+.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px}
+.url-text .label{display:block;font-size:10px;color:#8a7aa8;margin-bottom:4px;font-family:system-ui,sans-serif;letter-spacing:0}
+.url-text .link{color:#d4a8ff;font-weight:700;font-size:14px}
 .footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
 .footer p{margin:4px 0}
 .brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
@@ -677,6 +689,10 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
   <div class="qr-section">
     <h3><span class="ar">رمز QR للاتصال السريع</span><span class="en">Quick-connect QR code</span></h3>
     <div id="qrcode"></div>
+    <div class="url-text" id="urltext">
+      <span class="label"><span class="ar">الرابط</span><span class="en">URL</span></span>
+      <span class="link" id="urllink">—</span>
+    </div>
   </div>
   <div class="footer">
     <div class="brand-footer">DARK ZONE</div>
@@ -717,10 +733,12 @@ document.querySelectorAll('.modes button').forEach(b=>{
 });
 applyLang(localStorage.getItem('lang')||'ar');
 updateStatus();
+const PREVIEW_URL = 'http://192.168.1.100:8080/';
+$('#urllink').textContent = PREVIEW_URL;
 if(window.qrcode){
   try{
     var qr=qrcode(0,'M');
-    qr.addData('http://192.168.1.100:8080/');
+    qr.addData(PREVIEW_URL);
     qr.make();
     $('#qrcode').innerHTML=qr.createImgTag(4,8);
   }catch(e){$('#qrcode').innerHTML='<p>QR error</p>'}
@@ -775,7 +793,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v2</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
