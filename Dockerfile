@@ -48,7 +48,6 @@ H_EOF
 RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
-#include <orbis/VideoOut.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -70,11 +69,6 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <algorithm>
 
 #include "icon_data.h"
-#include "font_data.h"
-
-extern "C" {
-#include "qrcodegen.h"
-}
 
 #define PHOTOS_DIR       "/data/photos"
 #define SYS_PHOTO_DIR    "/user/av_contents/photo"
@@ -82,29 +76,12 @@ extern "C" {
 #define ICON_FILE        "/data/icon0.png"
 #define BOOT_LOG         "/data/boot.log"
 #define HTTP_PORT        8080
-#define FB_W             1920
-#define FB_H             1080
 #define DZ_PREFIX        "DARK00004_"
-#define FB_ALIGN         0x200000
 
 static int         g_srv = -1;
 static std::string g_mode = "idle";
-
-static uint32_t* g_fb = nullptr;
-static size_t    g_fbSize = (size_t)FB_W * FB_H * 4;
-static int       g_video = -1;
-static int       g_videoOk = 0;
-static int       g_dirty = 1;
-static off_t     g_directMemOff = 0;
-
-static uint8_t   g_qr[qrcodegen_BUFFER_LEN_MAX];
-static int       g_qrSize = 0;
-static bool      g_qrOk = false;
-static std::string g_url;
-
-static inline uint32_t col(uint8_t r, uint8_t g, uint8_t b) {
-    return 0xFF000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
-}
+static char        g_notif[256] = {0};
+static uint64_t    g_last_notif_tick = 0;
 
 static void logf(const char* fmt, ...) {
     FILE* f = fopen(LOG_FILE, "a");
@@ -172,181 +149,8 @@ static void set_mode(const char* m) {
     if (strcmp(m, "recv") == 0 || strcmp(m, "send") == 0 || strcmp(m, "idle") == 0) {
         if (g_mode != m) {
             g_mode = m;
-            g_dirty = 1;
             logf("mode->%s", m);
         }
-    }
-}
-
-static void fillRect(int x, int y, int w, int h, uint32_t color) {
-    if (!g_videoOk || !g_fb) return;
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + w; if (x1 > FB_W) x1 = FB_W;
-    int y1 = y + h; if (y1 > FB_H) y1 = FB_H;
-    for (int yy = y0; yy < y1; ++yy) {
-        uint32_t* row = g_fb + (size_t)yy * FB_W;
-        for (int xx = x0; xx < x1; ++xx) row[xx] = color;
-    }
-}
-
-static void drawChar(int x, int y, char ch, int scale, uint32_t color) {
-    unsigned char c = (unsigned char)ch;
-    if (c < 32 || c > 126) c = '?';
-    const unsigned char* glyph = font8x12[c - 32];
-    for (int ry = 0; ry < 12; ++ry) {
-        unsigned char bits = glyph[ry];
-        for (int rx = 0; rx < 8; ++rx) {
-            if (bits & (1u << (7 - rx))) {
-                fillRect(x + rx * scale, y + ry * scale, scale, scale, color);
-            }
-        }
-    }
-}
-
-static void drawTextCentered(const char* s, int y, int scale, uint32_t color) {
-    int len = (int)strlen(s);
-    int w = len * 8 * scale;
-    int x = (FB_W - w) / 2;
-    for (int i = 0; i < len; ++i) {
-        drawChar(x + i * 8 * scale, y, s[i], scale, color);
-    }
-}
-
-static void render_screen() {
-    if (!g_videoOk || !g_fb) return;
-
-    for (int y = 0; y < FB_H; ++y) {
-        float t = (float)y / (float)(FB_H - 1);
-        int r = (int)(26 + (10 - 26) * t);
-        int g = (int)(13 + (6 - 13) * t);
-        int b = (int)(58 + (24 - 58) * t);
-        uint32_t c = col((uint8_t)r, (uint8_t)g, (uint8_t)b);
-        uint32_t* row = g_fb + (size_t)y * FB_W;
-        for (int x = 0; x < FB_W; ++x) row[x] = c;
-    }
-
-    drawTextCentered("DARK ZONE", 74, 5, col(212, 168, 255));
-    drawTextCentered("Photo Bridge", 158, 3, col(138, 122, 168));
-
-    int urlY = 430;
-    if (g_qrOk && g_qrSize > 0) {
-        int scale = 520 / g_qrSize;
-        if (scale < 6) scale = 6;
-        int qrPx = scale * g_qrSize;
-        int pad = 36;
-        int boxW = qrPx + pad * 2;
-        int boxX = (FB_W - boxW) / 2;
-        int boxY = 232;
-        fillRect(boxX - 12, boxY - 12, boxW + 24, boxW + 24, col(62, 32, 116));
-        fillRect(boxX, boxY, boxW, boxW, 0xFFFFFFFF);
-        int qx = boxX + pad;
-        int qy = boxY + pad;
-        for (int y = 0; y < g_qrSize; ++y) {
-            for (int x = 0; x < g_qrSize; ++x) {
-                if (qrcodegen_getModule(g_qr, x, y)) {
-                    fillRect(qx + x * scale, qy + y * scale, scale, scale, col(12, 8, 22));
-                }
-            }
-        }
-        urlY = boxY + boxW + 28;
-    }
-
-    const char* url = g_url.c_str();
-    int len = (int)strlen(url);
-    int s = 3;
-    while (s > 1 && len * 8 * s > 1600) --s;
-    drawTextCentered(url, urlY, s, col(212, 168, 255));
-
-    const char* mt = "MODE: IDLE";
-    uint32_t mc = col(138, 122, 168);
-    if (g_mode == "recv") {
-        mt = "MODE: RECEIVE  (PS4 > PHONE)";
-        mc = col(52, 199, 89);
-    } else if (g_mode == "send") {
-        mt = "MODE: SEND  (PHONE > PS4)";
-        mc = col(255, 159, 10);
-    }
-    drawTextCentered(mt, 978, 3, mc);
-}
-
-static void present_screen() {
-    if (g_videoOk) sceVideoOutSubmitFlip(g_video, 0, 0, 0);
-}
-
-static bool allocate_display_mem() {
-    size_t dmem = sceKernelGetDirectMemorySize();
-    logf("directMemorySize=%zu", dmem);
-
-    int rc = sceKernelAllocateDirectMemory(0,
-                                           0,
-                                           g_fbSize,
-                                           FB_ALIGN,
-                                           3,
-                                           &g_directMemOff);
-    logf("allocateDirectMemory rc=%d off=%lld", rc, (long long)g_directMemOff);
-    if (rc < 0) return false;
-
-    void* p = nullptr;
-    rc = sceKernelMapDirectMemory(&p,
-                                  g_fbSize,
-                                  0x33,
-                                  0,
-                                  g_directMemOff,
-                                  FB_ALIGN);
-    logf("mapDirectMemory rc=%d p=%p", rc, p);
-    if (rc < 0 || !p) return false;
-
-    g_fb = (uint32_t*)p;
-    memset(g_fb, 0, g_fbSize);
-    return true;
-}
-
-static void init_video() {
-    g_video = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
-    logf("videoOutOpen rc=%d", g_video);
-    if (g_video < 0) return;
-
-    if (!allocate_display_mem()) {
-        sceVideoOutClose(g_video);
-        g_video = -1;
-        return;
-    }
-
-    sceVideoOutSetFlipRate(g_video, 0);
-
-    OrbisVideoOutBufferAttribute attr;
-    memset(&attr, 0, sizeof(attr));
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, 0, FB_W, FB_H, FB_W);
-
-    void* bufs[1] = { (void*)g_fb };
-    int rc = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
-    logf("registerBuffers rc=%d", rc);
-    if (rc < 0) {
-        sceVideoOutClose(g_video);
-        g_video = -1;
-        g_fb = nullptr;
-        return;
-    }
-
-    g_videoOk = 1;
-    logf("video ready: %dx%d", FB_W, FB_H);
-}
-
-static void build_qr(const std::string& url) {
-    static uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
-    bool ok = qrcodegen_encodeText(url.c_str(), temp, g_qr,
-                                   qrcodegen_Ecc_MEDIUM,
-                                   qrcodegen_VERSION_MIN,
-                                   qrcodegen_VERSION_MAX,
-                                   qrcodegen_Mask_AUTO, true);
-    if (ok) {
-        g_qrSize = qrcodegen_getSize(g_qr);
-        g_qrOk = true;
-        logf("qr size=%d for %s", g_qrSize, url.c_str());
-    } else {
-        g_qrOk = false;
-        logf("qr encode failed");
     }
 }
 
@@ -777,28 +581,21 @@ static std::string detect_ip() {
 
 int main() {
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6.07 boot ===\n"); fclose(bf); }
+    if (bf) { fprintf(bf, "=== v6.08 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v6.07 start ===");
-
-    init_video();
+    logf("=== Dark Zone Photo Bridge v6.08 start ===");
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
     std::string ip = detect_ip();
-    g_url = "http://" + ip + ":" + std::to_string(HTTP_PORT) + "/";
-    logf("URL: %s", g_url.c_str());
+    std::string url = "http://" + ip + ":" + std::to_string(HTTP_PORT) + "/";
+    logf("URL: %s", url.c_str());
 
-    build_qr(g_url);
+    snprintf(g_notif, sizeof(g_notif), "Dark Zone: %s", url.c_str());
 
-    if (g_videoOk) {
-        render_screen();
-        present_screen();
-        g_dirty = 0;
-    } else {
-        sendNotification(g_url.c_str());
-    }
+    sendNotification(g_notif);
+    sendNotification("Dark Zone ready - open the URL from your phone");
 
     scePadInit();
     int pad = scePadOpen(0, 0, 0, nullptr);
@@ -814,13 +611,12 @@ int main() {
             int c = accept(g_srv, (sockaddr*)&ca, &cl);
             if (c >= 0) handle(c);
         }
-        if (g_dirty) {
-            render_screen();
-            present_screen();
-            g_dirty = 0;
-        }
         if (++tick % 600 == 0) {
             rotate_log_if_needed();
+        }
+        if (tick - g_last_notif_tick >= 150) {
+            sendNotification(g_notif);
+            g_last_notif_tick = tick;
         }
 
         if (pad >= 0) {
@@ -829,8 +625,8 @@ int main() {
                 if (pd.buttons & ORBIS_PAD_BUTTON_CROSS)    { set_mode("recv"); }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_CIRCLE) { set_mode("send"); }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_SQUARE) {
-                    if (g_videoOk) { g_dirty = 1; }
-                    else sendNotification(g_url.c_str());
+                    sendNotification(g_notif);
+                    logf("square -> resend notif");
                 }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_TRIANGLE) { run = false; }
                 sceKernelUsleep(150000);
@@ -847,18 +643,18 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 6.07
+VERSION    := 6.08
 TITLE_ID   := DARK00004
 CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
-LIBS := -lc -lkernel -lScePad -lSceNet -lSceVideoOut -lc++ -lc++abi
+LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
 
 TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
 PROJDIR   := $(notdir $(CURDIR))
 INTDIR    := $(PROJDIR)/x64/Debug
 
-OBJS := $(INTDIR)/main.o $(INTDIR)/qrcodegen.o
+OBJS := $(INTDIR)/main.o
 
 BIN     := $(TOOLCHAIN)/bin/linux
 PKGTOOL := $(BIN)/PkgTool.Core
@@ -872,8 +668,6 @@ CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS
 CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
             -fno-exceptions -fno-rtti \
             -include /app/compat.h
-CFLAGS_C := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c \
-            -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
 LDFLAGS := -m elf_x86_64 -pie --script $(LINKX) --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib $(LIBS) $(CRT1)
 
@@ -909,11 +703,8 @@ eboot.bin: $(OBJS)
 >$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
 >$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
 
-$(INTDIR)/main.o: main.cpp icon_data.h font_data.h qrcodegen.h
+$(INTDIR)/main.o: main.cpp icon_data.h
 >$(CCX) $(CXXFLAGS) -o $@ $<
-
-$(INTDIR)/qrcodegen.o: qrcodegen.c qrcodegen.h
->$(CC) $(CFLAGS_C) -o $@ $<
 MK_EOF
 
 # ─────────────────────────────────────── icon0.png + icon_data.h
@@ -939,51 +730,6 @@ RUN mkdir -p sce_sys/about && \
     python3 make_icon.py && \
     xxd -i sce_sys/icon0.png > icon_data.h && \
     head -2 icon_data.h
-
-# ─────────────────────────────────────── runtime QR library (nayuki C)
-RUN wget -q -O qrcodegen.h https://raw.githubusercontent.com/nayuki/QR-Code-generator/master/c/qrcodegen.h && \
-    wget -q -O qrcodegen.c https://raw.githubusercontent.com/nayuki/QR-Code-generator/master/c/qrcodegen.c && \
-    test -s qrcodegen.h && test -s qrcodegen.c && ls -l qrcodegen.*
-
-# ─────────────────────────────────────── bitmap font for framebuffer text
-RUN cat > make_font.py << 'PY_EOF'
-from PIL import Image, ImageDraw, ImageFont
-W, H = 8, 12
-try:
-    font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf', 10)
-except Exception:
-    try:
-        font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 10)
-    except Exception:
-        font = ImageFont.load_default()
-rows_all = []
-for code in range(32, 127):
-    ch = chr(code)
-    im = Image.new('L', (W, H), 0)
-    d = ImageDraw.Draw(im)
-    if ch != ' ':
-        bbox = d.textbbox((0, 0), ch, font=font)
-        w = bbox[2] - bbox[0]; h = bbox[3] - bbox[1]
-        ox = (W - w) // 2 - bbox[0]
-        oy = (H - h) // 2 - bbox[1]
-        d.text((ox, oy), ch, fill=255, font=font)
-    rows = []
-    for y in range(H):
-        b = 0
-        for x in range(W):
-            if im.getpixel((x, y)) > 100:
-                b |= 1 << (7 - x)
-        rows.append(b)
-    rows_all.append(rows)
-with open('font_data.h', 'w') as f:
-    f.write('static const unsigned char font8x12[95][12] = {\n')
-    for rows in rows_all:
-        f.write('  {' + ','.join('0x%02X' % b for b in rows) + '},\n')
-    f.write('};\n')
-print('font_data.h generated')
-PY_EOF
-
-RUN python3 make_font.py && head -5 font_data.h
 
 # ─────────────────────────────────────── mandatory support modules + right.sprx
 RUN set -eux; \
@@ -1260,7 +1006,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6.07</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6.08</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
