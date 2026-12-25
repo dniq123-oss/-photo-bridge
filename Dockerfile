@@ -27,9 +27,6 @@ RUN set -eux; \
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
 
-# ▼ يجيب ملفات الـ repo (bg.jpg لو رفعتها)
-COPY . /app/
-
 RUN cat > compat.h << 'H_EOF'
 #pragma once
 #include <sys/time.h>
@@ -74,6 +71,7 @@ RUN cat > main.cpp << 'CPP_EOF'
 #define PHOTOS_DIR "/data/photos"
 #define LOG_FILE   "/data/photo_bridge.log"
 #define ICON_FILE  "/data/icon0.png"
+#define BG_FILE    "/data/bg.jpg"
 #define HTTP_PORT  8080
 
 static int         g_srv = -1;
@@ -93,44 +91,44 @@ static const char UI[] = R"UI(<!doctype html>
 <title>دارك زون — جسر الصور</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%);color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
+body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7)),url("/bg") center/cover no-repeat fixed;color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
 html[lang="en"] body{direction:ltr}
 [data-lang="ar"] .en{display:none}
 [data-lang="en"] .ar{display:none}
 .lang-btn{position:fixed;top:12px;left:12px;background:#150c2e;border:1px solid #2a1f3d;color:#d4a8ff;padding:8px 14px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;z-index:100}
 html[lang="en"] .lang-btn{left:auto;right:12px}
 .header{text-align:center;margin-bottom:20px}
-.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de}
-h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5px}
-.subtitle{color:#8a7aa8;font-size:13px;margin:0}
+.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de;background:#fff}
+h1{font-size:24px;margin:0 0 4px;color:#fff;font-weight:800;letter-spacing:.5px;text-shadow:0 2px 8px rgba(0,0,0,.9)}
+.subtitle{color:#d4a8ff;font-size:13px;margin:0;text-shadow:0 1px 4px rgba(0,0,0,.9)}
 .modes{display:flex;gap:8px;margin-bottom:14px}
-.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:#150c2e;color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px}
+.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:rgba(21,12,46,.85);color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px;backdrop-filter:blur(8px)}
 .modes button .en{font-size:11px;opacity:.7;font-weight:500}
 .modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5);transform:translateY(-1px)}
-#status{padding:14px 16px;border-radius:14px;background:#150c2e;border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s}
+#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;backdrop-filter:blur(8px)}
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
 .recv .upload{display:block}
 .send .browse{display:block}
 .upload input{display:none}
-.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700;transition:all .2s}
-.upload label:active{background:rgba(175,82,222,.25);transform:scale(.98)}
+.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.15);font-weight:700;transition:all .2s;backdrop-filter:blur(8px)}
+.upload label:active{background:rgba(175,82,222,.35);transform:scale(.98)}
 .upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
-.grid a{display:block;text-decoration:none;color:#e8e0f5;background:#150c2e;border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;transition:all .2s}
+.grid a{display:block;text-decoration:none;color:#e8e0f5;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;transition:all .2s;backdrop-filter:blur(8px)}
 .grid a:active{transform:scale(.96);border-color:#af52de}
 .grid img{width:100%;height:120px;object-fit:cover;display:block}
 .grid span{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8}
-.empty{grid-column:1/-1;text-align:center;padding:48px 20px;color:#6a5a88;font-size:14px;background:#150c2e;border:1px dashed #2a1f3d;border-radius:14px}
-.qr-section{background:#150c2e;border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center}
+.empty{grid-column:1/-1;text-align:center;padding:48px 20px;color:#b8a8d8;font-size:14px;background:rgba(21,12,46,.85);border:1px dashed #2a1f3d;border-radius:14px;backdrop-filter:blur(8px)}
+.qr-section{background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center;backdrop-filter:blur(8px)}
 .qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
 .qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
-.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
+.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#d4a8ff;font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
 .footer p{margin:4px 0}
-.brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
+.brand-footer{font-weight:800;color:#fff;letter-spacing:1px;font-size:13px;margin-bottom:6px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
 </style>
 <button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
 <div id="root">
@@ -231,8 +229,6 @@ if(window.qrcode){
     qr.make();
     $('#qrcode').innerHTML=qr.createImgTag(4,8);
   }catch(e){$('#qrcode').innerHTML='<p>QR error</p>'}
-}else{
-  $('#qrcode').innerHTML='<p>QR lib not loaded</p>';
 }
 poll();setInterval(poll,1000);
 </script></html>)UI";
@@ -325,6 +321,9 @@ static void handle(int fd) {
     }
     else if (method=="GET" && target=="/logo") {
         serve_file_bytes(fd, ICON_FILE, "image/png");
+    }
+    else if (method=="GET" && target=="/bg") {
+        serve_file_bytes(fd, BG_FILE, "image/jpeg");
     }
     else if (method=="GET" && target=="/file") {
         auto n = safe_name(urldec(qget(query,"name")));
@@ -526,7 +525,7 @@ eboot.bin: $(OBJS)
 >$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
 >$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
 
-$(INTDIR)/main.o: main.cpp icon_data.h bg_data.h
+$(INTDIR)/main.o: main.cpp icon_data.h
 >$(CCX) $(CXXFLAGS) -o $@ $<
 MK_EOF
 
@@ -556,37 +555,11 @@ RUN mkdir -p sce_sys/about && \
     xxd -i sce_sys/icon0.png > icon_data.h && \
     head -2 icon_data.h
 
-# ─────────────────────────────── fallback background generator
-RUN cat > make_bg.py << 'BG_EOF'
-from PIL import Image, ImageDraw, ImageFont
-im = Image.new('RGB', (1280, 720), (0, 0, 0))
-d = ImageDraw.Draw(im)
-for i in range(-2, 20):
-    x = i * 90
-    shade = 15 + (i % 4) * 8
-    d.polygon([(x, 720), (x+140, 720), (x+380, 0), (x+240, 0)], fill=(shade, shade, shade))
-try:
-    font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 80)
-except Exception:
-    font = ImageFont.load_default()
-d.text((640, 340), 'DARK', fill=(240, 240, 240), font=font, anchor='mm')
-try:
-    font2 = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 44)
-except Exception:
-    font2 = font
-d.text((640, 420), 'zone', fill=(180, 180, 180), font=font2, anchor='mm')
-im.save('/app/bg_default.jpg', 'JPEG', quality=80)
-print('default bg generated')
-BG_EOF
-
-# ─────────────────────────────── background detection + embed
+# ─────────────────────────────── background: download → convert → embed
 RUN set -eux; \
-    BG=""; \
-    for c in /app/bg.jpg /app/bg.jpeg /app/bg.png /app/background.jpg /app/background.png; do \
-        if [ -f "$c" ]; then BG="$c"; echo "Found bg: $c"; break; fi; \
-    done; \
-    if [ -z "$BG" ]; then echo "No bg file — using default"; python3 /app/make_bg.py; BG=/app/bg_default.jpg; fi; \
-    python3 -c "from PIL import Image; im=Image.open('$BG').convert('RGB'); im.thumbnail((1280,1280)); im.save('/app/bg_used.jpg','JPEG',quality=80); print('bg_used:', im.size)"; \
+    wget -q -O /app/bg_src.png \
+      "https://plain-eeur-prod-public.komododecks.com/202612/25/QUFKu3eyVD590YLtFbqzJ/image.png"; \
+    python3 -c "from PIL import Image; im=Image.open('/app/bg_src.png').convert('RGB'); im.thumbnail((1280,1280)); im.save('/app/bg_used.jpg','JPEG',quality=80); print('bg_used:', im.size)"; \
     xxd -i -n bg_jpg /app/bg_used.jpg > /app/bg_data.h; \
     head -2 /app/bg_data.h
 
@@ -601,9 +574,9 @@ extern unsigned int bg_jpg_len;''')
 
 s = s.replace('static void write_embedded_icon() {',
 '''static void write_embedded_bg() {
-    FILE* check = fopen("/data/bg.jpg", "rb");
+    FILE* check = fopen(BG_FILE, "rb");
     if (check) { fclose(check); return; }
-    FILE* out = fopen("/data/bg.jpg", "wb");
+    FILE* out = fopen(BG_FILE, "wb");
     if (out) {
         fwrite(bg_jpg, 1, bg_jpg_len, out);
         fclose(out);
@@ -614,11 +587,8 @@ static void write_embedded_icon() {''')
 
 s = s.replace('    write_embedded_icon();\n', '    write_embedded_icon();\n    write_embedded_bg();\n')
 
-s = s.replace('else if (method=="GET" && target=="/logo") {',
-              'else if (method=="GET" && target=="/bg") {\n        serve_file_bytes(fd, "/data/bg.jpg", "image/jpeg");\n    }\n    else if (method=="GET" && target=="/logo") {')
-
 old_bg = 'background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%)'
-new_bg = 'background:linear-gradient(rgba(0,0,0,.35),rgba(0,0,0,.6)),url("/bg") center/cover no-repeat fixed'
+new_bg = 'background:linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7)),url("/bg") center/cover no-repeat fixed'
 s = s.replace(old_bg, new_bg)
 
 open('main.cpp','w').write(s)
@@ -670,38 +640,38 @@ TEMPLATE = r'''<!doctype html>
 <title>دارك زون — معاينة</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:linear-gradient(rgba(0,0,0,.35),rgba(0,0,0,.6)),url(__BG__) center/cover no-repeat fixed;color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
+body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7)),url(__BG__) center/cover no-repeat fixed;color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
 html[lang="en"] body{direction:ltr}
 [data-lang="ar"] .en{display:none}
 [data-lang="en"] .ar{display:none}
 .lang-btn{position:fixed;top:12px;left:12px;background:#150c2e;border:1px solid #2a1f3d;color:#d4a8ff;padding:8px 14px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;z-index:100}
 html[lang="en"] .lang-btn{left:auto;right:12px}
 .header{text-align:center;margin-bottom:20px}
-.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de}
-h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5px}
-.subtitle{color:#b8a8d8;font-size:13px;margin:0;text-shadow:0 1px 4px rgba(0,0,0,.8)}
+.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de;background:#fff}
+h1{font-size:24px;margin:0 0 4px;color:#fff;font-weight:800;letter-spacing:.5px;text-shadow:0 2px 8px rgba(0,0,0,.9)}
+.subtitle{color:#d4a8ff;font-size:13px;margin:0;text-shadow:0 1px 4px rgba(0,0,0,.9)}
 .modes{display:flex;gap:8px;margin-bottom:14px}
-.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:rgba(21,12,46,.85);color:#b8a8d8;cursor:pointer;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:4px;backdrop-filter:blur(6px)}
+.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:rgba(21,12,46,.85);color:#b8a8d8;cursor:pointer;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:4px;backdrop-filter:blur(8px)}
 .modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5)}
-#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;backdrop-filter:blur(6px)}
+#status{padding:14px 16px;border-radius:14px;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;backdrop-filter:blur(8px)}
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
 .recv .upload{display:block}
 .send .browse{display:block}
 .upload input{display:none}
-.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.15);font-weight:700;backdrop-filter:blur(6px)}
+.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.15);font-weight:700;backdrop-filter:blur(8px)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
-.grid a{display:block;text-decoration:none;color:#e8e0f5;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;backdrop-filter:blur(6px)}
+.grid a{display:block;text-decoration:none;color:#e8e0f5;background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;backdrop-filter:blur(8px)}
 .grid img{width:100%;height:120px;object-fit:cover;display:block}
 .grid span{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8}
-.qr-section{background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center;backdrop-filter:blur(6px)}
+.qr-section{background:rgba(21,12,46,.85);border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center;backdrop-filter:blur(8px)}
 .qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px}
 #qrcode img{display:block;width:200px;height:200px}
-.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#b8a8d8;font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.8)}
+.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#d4a8ff;font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
 .footer p{margin:4px 0}
-.brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
+.brand-footer{font-weight:800;color:#fff;letter-spacing:1px;font-size:13px;margin-bottom:6px;text-shadow:0 1px 4px rgba(0,0,0,.9)}
 .preview-badge{display:inline-block;background:#af52de;color:#fff;padding:4px 12px;border-radius:12px;font-size:11px;font-weight:700;margin-bottom:8px}
 </style>
 <button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
