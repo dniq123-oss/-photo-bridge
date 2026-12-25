@@ -87,6 +87,19 @@ static void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
+// ——— الإصلاح: helper يستخدم OrbisNotificationRequest
+static void sendNotification(const char* msg) {
+    OrbisNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    req.type = 0;
+    req.magic = 0xFEEDF00D;
+    req.messageType = 0;
+    req.messageFlags = 0;
+    strncpy(req.message, msg, sizeof(req.message) - 1);
+    req.messageLen = (uint32_t)strlen(req.message);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
 static const char UI[] = R"UI(<!doctype html>
 <html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
@@ -438,7 +451,7 @@ int main() {
     snprintf(g_notif, sizeof(g_notif),
         "Dark Zone — افتح المتصفح: http://%s:%d/", ip.c_str(), HTTP_PORT);
     logf("URL: http://%s:%d/", ip.c_str(), HTTP_PORT);
-    sceKernelSendNotificationRequest(0, g_notif, sizeof(g_notif), 0);
+    sendNotification(g_notif);
 
     int pad = scePadOpen(-1, 0, 0, nullptr);
     logf("pad=%d", pad);
@@ -458,7 +471,7 @@ int main() {
                 if (pd.buttons & ORBIS_PAD_BUTTON_CROSS)    { g_mode = "recv"; logf("mode->recv"); }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_CIRCLE) { g_mode = "send"; logf("mode->send"); }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_SQUARE) {
-                    sceKernelSendNotificationRequest(0, g_notif, sizeof(g_notif), 0);
+                    sendNotification(g_notif);
                 }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_TRIANGLE) { run = false; }
                 sceKernelUsleep(150000);
