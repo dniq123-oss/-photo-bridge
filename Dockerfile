@@ -433,7 +433,7 @@ static void write_embedded_icon() {
 int main() {
     mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
     write_embedded_icon();
-    logf("=== Dark Zone Photo Bridge v2 start ===");
+    logf("=== Dark Zone Photo Bridge v3 start ===");
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
@@ -478,9 +478,9 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 2.00
-TITLE_ID   := BREW00092
-CONTENT_ID := IV0000-BREW00092_00-DARKZONE00000002
+VERSION    := 3.00
+TITLE_ID   := DARKZONE01
+CONTENT_ID := IV0000-DARKZONE01_00-DARKZONE00000003
 
 LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
@@ -793,7 +793,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v2</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v3</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
