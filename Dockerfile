@@ -55,7 +55,6 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <netdb.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -87,16 +86,14 @@ static void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-// ——— الإصلاح: helper يستخدم OrbisNotificationRequest
+// ─── الإصلاح: الحقول الصحيحة لـ OrbisNotificationRequest في OpenOrbis
 static void sendNotification(const char* msg) {
     OrbisNotificationRequest req;
     memset(&req, 0, sizeof(req));
-    req.type = 0;
-    req.magic = 0xFEEDF00D;
-    req.messageType = 0;
-    req.messageFlags = 0;
+    req.type = (OrbisNotificationRequestType)0;   // NotificationRequest
     strncpy(req.message, msg, sizeof(req.message) - 1);
-    req.messageLen = (uint32_t)strlen(req.message);
+    req.message[sizeof(req.message) - 1] = 0;
+    req.messageLength = (int32_t)strlen(req.message);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
@@ -392,40 +389,26 @@ static bool start_server() {
     return true;
 }
 
+// بدون netdb.h / inet_ntop — نستخدم UDP connect trick ونسجّل البايتات يدوياً
 static std::string detect_ip() {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s >= 0) {
         sockaddr_in target{};
         target.sin_family = AF_INET;
         target.sin_port = htons(53);
-        inet_pton(AF_INET, "8.8.8.8", &target.sin_addr);
+        target.sin_addr.s_addr = 0x08080808; // 8.8.8.8 symmetric
         if (connect(s, (sockaddr*)&target, sizeof(target)) == 0) {
             sockaddr_in local{};
             socklen_t len = sizeof(local);
             if (getsockname(s, (sockaddr*)&local, &len) == 0) {
-                char buf[32];
-                if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
-                    close(s);
-                    return std::string(buf);
-                }
+                unsigned char* b = (unsigned char*)&local.sin_addr.s_addr;
+                char ipbuf[32];
+                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+                close(s);
+                return std::string(ipbuf);
             }
         }
         close(s);
-    }
-    char hostname[256] = {0};
-    if (gethostname(hostname, sizeof(hostname)) == 0 && hostname[0]) {
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        addrinfo* res = nullptr;
-        if (getaddrinfo(hostname, nullptr, &hints, &res) == 0 && res) {
-            sockaddr_in* sin = (sockaddr_in*)res->ai_addr;
-            char buf[32];
-            if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
-                freeaddrinfo(res);
-                return std::string(buf);
-            }
-            freeaddrinfo(res);
-        }
     }
     return "YOUR_PS4_IP";
 }
@@ -449,7 +432,7 @@ int main() {
 
     std::string ip = detect_ip();
     snprintf(g_notif, sizeof(g_notif),
-        "Dark Zone — افتح المتصفح: http://%s:%d/", ip.c_str(), HTTP_PORT);
+        "Dark Zone - http://%s:%d/", ip.c_str(), HTTP_PORT);
     logf("URL: http://%s:%d/", ip.c_str(), HTTP_PORT);
     sendNotification(g_notif);
 
@@ -581,7 +564,7 @@ RUN mkdir -p sce_sys/about && \
 # ─────────────────────────────────────── build pkg
 RUN make -j
 
-# ─────────────────────────────────────── preview generator
+# ─────────────────────────────────────── preview generator (8 images)
 RUN cat > make_preview.py << 'PY_EOF'
 import base64, io, os
 from PIL import Image, ImageDraw, ImageFont
@@ -594,16 +577,30 @@ def load_font(size):
     except Exception:
         return ImageFont.load_default()
 
-cols = [((175,82,222), 'PHOTO 1'), ((52,199,89), 'PHOTO 2'), ((255,159,10), 'PHOTO 3')]
-b64s = []
-for i,(rgb,label) in enumerate(cols, 1):
+colors = [
+    ((175,82,222), 'PHOTO 1'),
+    ((52,199,89),  'PHOTO 2'),
+    ((255,159,10), 'PHOTO 3'),
+    ((10,132,255), 'PHOTO 4'),
+    ((255,69,58),  'PHOTO 5'),
+    ((90,200,250), 'PHOTO 6'),
+    ((255,55,95),  'PHOTO 7'),
+    ((94,92,230),  'PHOTO 8'),
+]
+
+grid_items = []
+for i,(rgb,label) in enumerate(colors, 1):
     im = Image.new('RGB', (360,360), rgb)
     d = ImageDraw.Draw(im)
     d.text((180,180), label, fill='white', anchor='mm', font=load_font(52))
     jp = f'/app/preview_imgs/photo_{i}.jpg'
     im.save(jp, 'JPEG', quality=75)
     buf = io.BytesIO(); im.save(buf, 'JPEG', quality=75)
-    b64s.append('data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode())
+    b64 = 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode()
+    grid_items.append(
+        f'<a href="#"><img src="{b64}"><span>photo_{i}.jpg</span></a>'
+    )
+grid_html = '\n    '.join(grid_items)
 
 logo = Image.new('RGB', (256,256), (15,8,35))
 ld = ImageDraw.Draw(logo)
@@ -666,7 +663,7 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
   <div class="modes">
     <button data-mode="recv"><span class="ar">📥 استقبال</span><span class="en">📥 Receive</span></button>
     <button data-mode="idle"><span class="ar">⏸️ إيقاف</span><span class="en">⏸️ Stop</span></button>
-    <button data-mode="send"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
+    <button data-mode="send" class="active"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
   </div>
   <div id="status"></div>
   <div class="upload">
@@ -677,9 +674,7 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
     <input id="file" type="file" accept="image/*" multiple>
   </div>
   <div class="browse"><div id="grid" class="grid">
-    <a href="#"><img src="__P1__"><span>photo_1.jpg</span></a>
-    <a href="#"><img src="__P2__"><span>photo_2.jpg</span></a>
-    <a href="#"><img src="__P3__"><span>photo_3.jpg</span></a>
+    __GRID__
   </div></div>
   <div class="qr-section">
     <h3><span class="ar">رمز QR للاتصال السريع</span><span class="en">Quick-connect QR code</span></h3>
@@ -738,9 +733,7 @@ if(window.qrcode){
 
 html = (TEMPLATE
     .replace('__LOGO__', logo_b64)
-    .replace('__P1__', b64s[0])
-    .replace('__P2__', b64s[1])
-    .replace('__P3__', b64s[2]))
+    .replace('__GRID__', grid_html))
 with open('/app/preview.html','w',encoding='utf-8') as f:
     f.write(html)
 print('preview.html written:', os.path.getsize('/app/preview.html'))
@@ -750,7 +743,15 @@ RUN python3 make_preview.py
 
 RUN set -eux; \
     rm -f /app/preview.zip; \
-    zip -j /app/preview.zip /app/preview.html /app/preview_imgs/photo_1.jpg /app/preview_imgs/photo_2.jpg /app/preview_imgs/photo_3.jpg; \
+    zip -j /app/preview.zip /app/preview.html \
+        /app/preview_imgs/photo_1.jpg \
+        /app/preview_imgs/photo_2.jpg \
+        /app/preview_imgs/photo_3.jpg \
+        /app/preview_imgs/photo_4.jpg \
+        /app/preview_imgs/photo_5.jpg \
+        /app/preview_imgs/photo_6.jpg \
+        /app/preview_imgs/photo_7.jpg \
+        /app/preview_imgs/photo_8.jpg; \
     ls -la /app/preview.zip /app/preview.html
 
 # ─────────────────────────────────────── server.py
