@@ -76,13 +76,15 @@ extern "C" {
 #include "qrcodegen.h"
 }
 
-#define PHOTOS_DIR "/data/photos"
-#define LOG_FILE   "/data/photo_bridge.log"
-#define ICON_FILE  "/data/icon0.png"
-#define BOOT_LOG   "/data/boot.log"
-#define HTTP_PORT  8080
-#define FB_W       1920
-#define FB_H       1080
+#define PHOTOS_DIR       "/data/photos"
+#define SYS_PHOTO_DIR    "/user/av_contents/photo"
+#define LOG_FILE         "/data/photo_bridge.log"
+#define ICON_FILE        "/data/icon0.png"
+#define BOOT_LOG         "/data/boot.log"
+#define HTTP_PORT        8080
+#define FB_W             1920
+#define FB_H             1080
+#define DZ_PREFIX        "DARK00004_"
 
 static int         g_srv = -1;
 static std::string g_mode = "idle";
@@ -108,6 +110,19 @@ static void logf(const char* fmt, ...) {
     if (!f) return;
     va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
     fputc('\n', f); fclose(f);
+}
+
+static void rotate_log_if_needed() {
+    long sz = 0;
+    FILE* f = fopen(LOG_FILE, "rb");
+    if (f) { fseek(f, 0, SEEK_END); sz = ftell(f); fclose(f); }
+    if (sz > 1024 * 1024) {
+        FILE* out = fopen(LOG_FILE, "wb");
+        if (out) {
+            fprintf(out, "=== log rotated (was %ld bytes) ===\n", sz);
+            fclose(out);
+        }
+    }
 }
 
 static void sendNotification(const char* msg) {
@@ -140,13 +155,6 @@ static void self_heal() {
             fclose(out);
             logf("heal: icon0.png restored (%zu bytes)", sce_sys_icon0_png_len);
         }
-    }
-
-    long lsz = file_size(LOG_FILE);
-    if (lsz > (4 * 1024 * 1024)) {
-        FILE* t = fopen(LOG_FILE, "wb");
-        if (t) fclose(t);
-        logf("heal: log truncated (was %ld bytes)", lsz);
     }
 
     DIR* d = opendir(PHOTOS_DIR);
@@ -201,62 +209,6 @@ static void drawTextCentered(const char* s, int y, int scale, uint32_t color) {
     int x = (FB_W - w) / 2;
     for (int i = 0; i < len; ++i) {
         drawChar(x + i * 8 * scale, y, s[i], scale, color);
-    }
-}
-
-static void draw_glitch_splash(int frame) {
-    if (!g_videoOk || !g_fb) return;
-
-    uint8_t br = (uint8_t)(9 + (frame % 4));
-    for (int y = 0; y < FB_H; ++y) {
-        uint32_t c = col(br, 6, 24);
-        uint32_t* row = g_fb + (size_t)y * FB_W;
-        for (int x = 0; x < FB_W; ++x) row[x] = c;
-    }
-
-    const char* t = "DARK ZONE";
-    int len = 9;
-    int scale = 14;
-    int w = len * 8 * scale;
-    int x0 = (FB_W - w) / 2;
-    int y0 = FB_H / 2 - (12 * scale) / 2;
-
-    for (int i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)t[i];
-        const unsigned char* glyph = font8x12[c - 32];
-        for (int ry = 0; ry < 12; ++ry) {
-            unsigned char bits = glyph[ry];
-            int shift = 0;
-            if (((frame * 7 + i * 3 + ry * 5) % 11) == 0) {
-                shift = (((frame + i + ry) % 3) - 1) * scale * 2;
-            }
-            for (int rx = 0; rx < 8; ++rx) {
-                if (bits & (1u << (7 - rx))) {
-                    uint32_t color = col(212, 168, 255);
-                    if (((frame + i + ry) % 23) == 0) color = col(255, 60, 200);
-                    else if (((frame + i + ry) % 19) == 0) color = col(60, 220, 255);
-                    fillRect(x0 + i * 8 * scale + rx * scale + shift,
-                             y0 + ry * scale, scale, scale, color);
-                }
-            }
-        }
-    }
-
-    for (int y = 0; y < FB_H; y += 3) {
-        uint32_t* row = g_fb + (size_t)y * FB_W;
-        for (int x = 0; x < FB_W; ++x) {
-            uint32_t p = row[x];
-            uint8_t r = (uint8_t)(p & 0xFF);
-            uint8_t g = (uint8_t)((p >> 8) & 0xFF);
-            uint8_t b = (uint8_t)((p >> 16) & 0xFF);
-            row[x] = col(r >> 1, g >> 1, b >> 1);
-        }
-    }
-
-    int bandY = (frame * 53) % FB_H;
-    for (int y = bandY; y < bandY + 28 && y < FB_H; ++y) {
-        uint32_t* row = g_fb + (size_t)y * FB_W;
-        for (int x = 0; x < FB_W; ++x) row[x] ^= 0x00FFFFFFu;
     }
 }
 
@@ -325,7 +277,7 @@ static bool allocate_display_mem() {
     int rc = sceKernelAllocateDirectMemory(0,
                                            sceKernelGetDirectMemorySize(),
                                            g_fbSize,
-                                           0x200000,
+                                           0x1000,
                                            3,
                                            &g_directMemOff);
     logf("allocateDirectMemory rc=%d off=%lld", rc, (long long)g_directMemOff);
@@ -334,10 +286,10 @@ static bool allocate_display_mem() {
     void* p = nullptr;
     rc = sceKernelMapDirectMemory(&p,
                                   g_fbSize,
-                                  3,
+                                  0x33,
                                   0,
                                   g_directMemOff,
-                                  0x200000);
+                                  0x1000);
     logf("mapDirectMemory rc=%d p=%p", rc, p);
     if (rc < 0 || !p) return false;
 
@@ -361,8 +313,7 @@ static void init_video() {
 
     OrbisVideoOutBufferAttribute attr;
     memset(&attr, 0, sizeof(attr));
-    // format 0x80000000 (A8R8G8B8_SRGB), tiling 1, aspect 0, width, height, pitch
-    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, 0, FB_W, FB_H, FB_W);
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 0, 0, FB_W, FB_H, FB_W);
 
     void* bufs[1] = { (void*)g_fb };
     int rc = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
@@ -395,6 +346,14 @@ static void build_qr(const std::string& url) {
     }
 }
 
+static std::string dz_name(const std::string& orig) {
+    std::string base = orig;
+    size_t slash = base.find_last_of('/');
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    if (base.rfind(DZ_PREFIX, 0) == 0) return base;
+    return std::string(DZ_PREFIX) + base;
+}
+
 static const char UI[] = R"UI(<!doctype html>
 <html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
@@ -425,11 +384,16 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700;transition:all .2s}
 .upload label:active{background:rgba(175,82,222,.25);transform:scale(.98)}
 .upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
-.grid a{display:block;text-decoration:none;color:#e8e0f5;background:#150c2e;border:1px solid #2a1f3d;border-radius:10px;overflow:hidden;transition:all .2s}
-.grid a:active{transform:scale(.96);border-color:#af52de}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}
+.grid .item{background:#150c2e;border:1px solid #2a1f3d;border-radius:12px;overflow:hidden}
 .grid img{width:100%;height:120px;object-fit:cover;display:block}
-.grid span{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8}
+.grid .name{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8;direction:ltr;text-align:left}
+.grid .btns{display:flex;gap:4px;padding:0 6px 8px}
+.grid .btn{flex:1;text-align:center;text-decoration:none;font-size:11px;font-weight:700;padding:8px 4px;border-radius:8px;cursor:pointer;border:0}
+.grid .dl{background:#af52de;color:#fff}
+.grid .dl:active{background:#6a1fbd}
+.grid .keep{background:#1f7a4d;color:#fff}
+.grid .keep:active{background:#14532d}
 .empty{grid-column:1/-1;text-align:center;padding:48px 20px;color:#6a5a88;font-size:14px;background:#150c2e;border:1px dashed #2a1f3d;border-radius:14px}
 .qr-section{background:#150c2e;border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center}
 .qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
@@ -500,7 +464,7 @@ function statusMsg(mode){
     if(mode==='send')return '📤 Send photos from your phone to PS4';
     return '⏸️ Idle';
   }
-  if(mode==='recv')return '📥 اضغط على صورة لتحميلها على هاتفك';
+  if(mode==='recv')return '📥 اختر صورة للتحميل أو حفظها في دارك';
   if(mode==='send')return '📤 أرسل صوراً من هاتفك إلى السوني';
   return '⏸️ التطبيق في وضع الانتظار';
 }
@@ -516,10 +480,29 @@ async function poll(){
           document.documentElement.lang==='en'?'No photos on PS4':'لا توجد صور على السوني')+'</div>';
       }
       for(const f of j.files){
-        const a=document.createElement('a');
-        a.href='/file?name='+encodeURIComponent(f);a.download=f;
-        a.innerHTML='<img src="/file?name='+encodeURIComponent(f)+'" loading="lazy"><span>'+f+'</span>';
-        g.appendChild(a);
+        const enc=encodeURIComponent(f);
+        const short=f.split('/').pop();
+        const item=document.createElement('div');
+        item.className='item';
+        item.innerHTML='<img src="/file?name='+enc+'" loading="lazy"><span class="name">'+short+'</span>';
+        const btns=document.createElement('div');
+        btns.className='btns';
+        const dl=document.createElement('a');
+        dl.className='btn dl';
+        dl.href='/file?name='+enc+'&dl=1';
+        dl.textContent=document.documentElement.lang==='en'?'Download':'تحميل';
+        const kp=document.createElement('button');
+        kp.className='btn keep';
+        kp.textContent=document.documentElement.lang==='en'?'Save':'حفظ في دارك';
+        kp.onclick=async()=>{
+          kp.textContent='...';
+          await fetch('/keep?name='+enc,{method:'POST'});
+          kp.textContent=document.documentElement.lang==='en'?'Saved':'تم';
+        };
+        btns.appendChild(dl);
+        btns.appendChild(kp);
+        item.appendChild(btns);
+        g.appendChild(item);
       }
     }
   }catch(e){
@@ -542,7 +525,6 @@ $('#file').onchange=async e=>{
   status.textContent=(lang==='en'?`✅ Sent ${done} photos`:`✅ تم إرسال ${done} صورة إلى السوني`);
   e.target.value='';
 };
-// ─── QR + URL text
 $('#urllink').textContent = location.origin;
 if(window.qrcode){
   try{
@@ -561,12 +543,13 @@ static void send_all(int fd, const void* b, size_t n) {
     auto* p = (const char*)b;
     while (n) { ssize_t s = send(fd, p, n, 0); if (s <= 0) return; p += s; n -= (size_t)s; }
 }
-static void respond(int fd, int code, const char* ct, const void* b, size_t n) {
+static void respond(int fd, int code, const char* ct, const void* b, size_t n,
+                    const char* extra_hdr = nullptr) {
     const char* rs = code==200?"OK":code==404?"Not Found":"Error";
-    char h[512]; int k = snprintf(h,sizeof(h),
+    char h[768]; int k = snprintf(h,sizeof(h),
         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
-        code, rs, ct, n);
+        "Connection: close\r\nAccess-Control-Allow-Origin: *\r\n%s\r\n",
+        code, rs, ct, n, extra_hdr ? extra_hdr : "");
     send_all(fd,h,(size_t)k); if (n) send_all(fd,b,n);
 }
 static bool read_line(int fd, std::string& s) {
@@ -597,26 +580,76 @@ static std::string safe_name(const std::string& n) {
     for (char c : n) if (c!='/'&&c!='\\'&&(unsigned char)c>=32) r+=c;
     return r.empty()?"file":r;
 }
-static std::vector<std::string> list_photos() {
-    std::vector<std::string> r;
-    DIR* d = opendir(PHOTOS_DIR);
-    if (!d) return r;
-    while (dirent* e = readdir(d)) if (e->d_name[0] != '.') r.emplace_back(e->d_name);
-    closedir(d); std::sort(r.begin(), r.end()); return r;
+
+static void scan_dir(const std::string& dir, std::vector<std::string>& out, int depth) {
+    if (depth > 6) return;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        std::string name = e->d_name;
+        std::string full = dir + "/" + name;
+        struct stat st;
+        if (stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            scan_dir(full, out, depth + 1);
+        } else {
+            std::string lower = name;
+            for (auto& ch : lower) ch = (char)tolower((unsigned char)ch);
+            if (lower.size() >= 4 &&
+                (lower.substr(lower.size()-4) == ".jpg" ||
+                 lower.substr(lower.size()-4) == ".png")) {
+                out.push_back(full);
+            }
+        }
+    }
+    closedir(d);
 }
 
-static void serve_file_bytes(int fd, const char* path, const char* ctype) {
+static std::vector<std::string> list_photos() {
+    std::vector<std::string> out;
+    scan_dir(SYS_PHOTO_DIR, out, 0);
+    scan_dir(PHOTOS_DIR, out, 0);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+static std::string resolve_photo(const std::string& name) {
+    if (name.find('/') != std::string::npos) return name;
+    auto fs = list_photos();
+    for (auto& f : fs) {
+        if (f.size() >= name.size() &&
+            f.substr(f.size()-name.size()) == name) return f;
+    }
+    return std::string(PHOTOS_DIR) + "/" + name;
+}
+
+static void serve_file_bytes(int fd, const char* path, const char* ctype,
+                             const std::string& downloadName) {
     FILE* f = fopen(path,"rb");
     if (!f) { respond(fd,404,"text/plain","not found",9); return; }
     fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
-    char h[300]; int k=snprintf(h,sizeof(h),
+    char h[512]; int k=snprintf(h,sizeof(h),
         "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
-        "Content-Length: %ld\r\nConnection: close\r\nCache-Control: public, max-age=3600\r\n\r\n",
-        ctype, sz);
+        "Content-Length: %ld\r\nConnection: close\r\nCache-Control: public, max-age=3600\r\n"
+        "Content-Disposition: attachment; filename=\"%s\"\r\n\r\n",
+        ctype, sz, downloadName.c_str());
     send_all(fd,h,(size_t)k);
     char buf[16384]; size_t rd;
     while ((rd=fread(buf,1,sizeof(buf),f))>0) send_all(fd,buf,rd);
     fclose(f);
+}
+
+static bool copy_file(const std::string& src, const std::string& dst) {
+    FILE* in = fopen(src.c_str(), "rb");
+    if (!in) return false;
+    FILE* out = fopen(dst.c_str(), "wb");
+    if (!out) { fclose(in); return false; }
+    char buf[16384]; size_t r;
+    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, r, out);
+    fclose(in); fclose(out);
+    return true;
 }
 
 static void handle(int fd) {
@@ -639,22 +672,41 @@ static void handle(int fd) {
     else if (method=="GET" && target=="/state") {
         auto fs = list_photos();
         std::string j = "{\"mode\":\""+g_mode+"\",\"files\":[";
-        for (size_t i=0;i<fs.size();++i) { if(i) j+=","; j+="\""+fs[i]+"\""; }
+        for (size_t i=0;i<fs.size();++i) {
+            if(i) j+=",";
+            j += "\"" + fs[i] + "\"";
+        }
         j += "]}";
         respond(fd,200,"application/json",j.c_str(),j.size());
     }
     else if (method=="GET" && target=="/logo") {
-        serve_file_bytes(fd, ICON_FILE, "image/png");
+        serve_file_bytes(fd, ICON_FILE, "image/png", "DARK00004_icon.png");
     }
     else if (method=="GET" && target=="/file") {
-        auto n = safe_name(urldec(qget(query,"name")));
-        std::string p = std::string(PHOTOS_DIR)+"/"+n;
-        serve_file_bytes(fd, p.c_str(), "application/octet-stream");
+        std::string name = urldec(qget(query,"name"));
+        std::string p = resolve_photo(name);
+        std::string base = p;
+        size_t sl = base.find_last_of('/');
+        if (sl != std::string::npos) base = base.substr(sl + 1);
+        std::string dl = dz_name(base);
+        serve_file_bytes(fd, p.c_str(), "application/octet-stream", dl);
+    }
+    else if (method=="POST" && target=="/keep") {
+        std::string name = urldec(qget(query,"name"));
+        std::string src = resolve_photo(name);
+        std::string base = src;
+        size_t sl = base.find_last_of('/');
+        if (sl != std::string::npos) base = base.substr(sl + 1);
+        std::string dst = std::string(PHOTOS_DIR) + "/" + dz_name(base);
+        bool ok = copy_file(src, dst);
+        logf("keep: %s -> %s (%s)", src.c_str(), dst.c_str(), ok ? "ok" : "fail");
+        std::string j = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
+        respond(fd,200,"application/json",j.c_str(),j.size());
     }
     else if (method=="POST" && target=="/upload") {
-        auto n = safe_name(urldec(qget(query,"name")));
-        std::string p = std::string(PHOTOS_DIR)+"/"+n;
-        FILE* f = fopen(p.c_str(),"wb");
+        std::string n = safe_name(urldec(qget(query,"name")));
+        std::string dst = std::string(PHOTOS_DIR) + "/" + dz_name(n);
+        FILE* f = fopen(dst.c_str(),"wb");
         if (!f) { respond(fd,500,"text/plain","cannot open",11); close(fd); return; }
         size_t rem = clen; char buf[16384];
         while (rem>0) {
@@ -663,10 +715,10 @@ static void handle(int fd) {
             fwrite(buf,1,(size_t)r,f); rem -= (size_t)r;
         }
         fclose(f);
-        char m[128]; int k=snprintf(m,sizeof(m),
-            "{\"ok\":true,\"name\":\"%s\",\"size\":%zu}",n.c_str(),clen);
+        char m[256]; int k=snprintf(m,sizeof(m),
+            "{\"ok\":true,\"name\":\"%s\",\"size\":%zu}", dst.c_str(), clen);
         respond(fd,200,"application/json",m,(size_t)k);
-        logf("upload: %s (%zu)", n.c_str(), clen);
+        logf("upload: %s (%zu)", dst.c_str(), clen);
     }
     else if (method=="POST" && target=="/mode") {
         auto m = qget(query,"m");
@@ -721,10 +773,10 @@ static std::string detect_ip() {
 
 int main() {
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6.03 boot ===\n"); fclose(bf); }
+    if (bf) { fprintf(bf, "=== v6.05 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v6.03 start ===");
+    logf("=== Dark Zone Photo Bridge v6.05 start ===");
 
     init_video();
 
@@ -737,11 +789,6 @@ int main() {
     build_qr(g_url);
 
     if (g_videoOk) {
-        for (int f = 0; f < 72; ++f) {
-            draw_glitch_splash(f);
-            present_screen();
-            sceKernelUsleep(16666);
-        }
         render_screen();
         present_screen();
         g_dirty = 0;
@@ -749,10 +796,11 @@ int main() {
         sendNotification(g_url.c_str());
     }
 
-    int pad = scePadOpen(-1, 0, 0, nullptr);
+    int pad = scePadOpen(0xFF, 0, 0, nullptr);
     logf("pad=%d", pad);
 
     bool run = true;
+    int tick = 0;
     while (run) {
         fd_set fs; FD_ZERO(&fs); FD_SET(g_srv, &fs);
         timeval tv{0, 100000};
@@ -765,6 +813,9 @@ int main() {
             render_screen();
             present_screen();
             g_dirty = 0;
+        }
+        if (++tick % 600 == 0) {
+            rotate_log_if_needed();
         }
 
         if (pad >= 0) {
@@ -791,7 +842,7 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 6.03
+VERSION    := 6.05
 TITLE_ID   := DARK00004
 CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
@@ -1204,7 +1255,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6.03</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6.05</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
