@@ -48,6 +48,7 @@ H_EOF
 RUN cat > main.cpp << 'CPP_EOF'
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
+#include <orbis/VideoOut.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -69,16 +70,38 @@ RUN cat > main.cpp << 'CPP_EOF'
 #include <algorithm>
 
 #include "icon_data.h"
+#include "font_data.h"
+
+extern "C" {
+#include "qrcodegen.h"
+}
 
 #define PHOTOS_DIR "/data/photos"
 #define LOG_FILE   "/data/photo_bridge.log"
 #define ICON_FILE  "/data/icon0.png"
 #define BOOT_LOG   "/data/boot.log"
 #define HTTP_PORT  8080
+#define FB_W       1920
+#define FB_H       1080
 
 static int         g_srv = -1;
 static std::string g_mode = "idle";
-static char        g_notif[256] = {0};
+
+// ─── framebuffer
+static uint32_t g_fbStorage[FB_W * FB_H] __attribute__((aligned(4096)));
+static int      g_video = -1;
+static int      g_videoOk = 0;
+static int      g_dirty = 1;
+
+// ─── qr
+static uint8_t  g_qr[qrcodegen_BUFFER_LEN_MAX];
+static int      g_qrSize = 0;
+static bool     g_qrOk = false;
+static std::string g_url;
+
+static inline uint32_t col(uint8_t r, uint8_t g, uint8_t b) {
+    return 0xFF000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+}
 
 static void logf(const char* fmt, ...) {
     FILE* f = fopen(LOG_FILE, "a");
@@ -87,7 +110,6 @@ static void logf(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-// OpenOrbis v0.5.4: no messageLength member — memset handles null terminator
 static void sendNotification(const char* msg) {
     OrbisNotificationRequest req;
     memset(&req, 0, sizeof(req));
@@ -95,12 +117,6 @@ static void sendNotification(const char* msg) {
     if (n > 1023) n = 1023;
     memcpy(req.message, msg, n);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-}
-
-static bool file_exists(const char* path) {
-    FILE* f = fopen(path, "rb");
-    if (f) { fclose(f); return true; }
-    return false;
 }
 
 static long file_size(const char* path) {
@@ -112,12 +128,10 @@ static long file_size(const char* path) {
     return sz;
 }
 
-// Self-heal: ensure /data dirs exist, icon valid, logs sane
 static void self_heal() {
     mkdir("/data", 0777);
     mkdir(PHOTOS_DIR, 0777);
 
-    // Icon: if missing OR size mismatch (corrupt/truncated), rewrite from embedded blob
     long isz = file_size(ICON_FILE);
     if (isz <= 0 || (size_t)isz != sce_sys_icon0_png_len) {
         FILE* out = fopen(ICON_FILE, "wb");
@@ -128,7 +142,6 @@ static void self_heal() {
         }
     }
 
-    // Log: if absurdly large (corrupt spam), truncate to fresh file
     long lsz = file_size(LOG_FILE);
     if (lsz > (4 * 1024 * 1024)) {
         FILE* t = fopen(LOG_FILE, "wb");
@@ -136,13 +149,160 @@ static void self_heal() {
         logf("heal: log truncated (was %ld bytes)", lsz);
     }
 
-    // Photos dir sanity — recreate if somehow gone
     DIR* d = opendir(PHOTOS_DIR);
     if (!d) {
         mkdir(PHOTOS_DIR, 0777);
         logf("heal: photos dir recreated");
     } else {
         closedir(d);
+    }
+}
+
+static void set_mode(const char* m) {
+    if (!m) return;
+    if (strcmp(m, "recv") == 0 || strcmp(m, "send") == 0 || strcmp(m, "idle") == 0) {
+        if (g_mode != m) {
+            g_mode = m;
+            g_dirty = 1;
+            logf("mode->%s", m);
+        }
+    }
+}
+
+// ─── framebuffer drawing
+static void fillRect(int x, int y, int w, int h, uint32_t color) {
+    if (!g_videoOk) return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w; if (x1 > FB_W) x1 = FB_W;
+    int y1 = y + h; if (y1 > FB_H) y1 = FB_H;
+    for (int yy = y0; yy < y1; ++yy) {
+        uint32_t* row = g_fbStorage + (size_t)yy * FB_W;
+        for (int xx = x0; xx < x1; ++xx) row[xx] = color;
+    }
+}
+
+static void drawChar(int x, int y, char ch, int scale, uint32_t color) {
+    unsigned char c = (unsigned char)ch;
+    if (c < 32 || c > 126) c = '?';
+    const unsigned char* glyph = font8x12[c - 32];
+    for (int ry = 0; ry < 12; ++ry) {
+        unsigned char bits = glyph[ry];
+        for (int rx = 0; rx < 8; ++rx) {
+            if (bits & (1u << (7 - rx))) {
+                fillRect(x + rx * scale, y + ry * scale, scale, scale, color);
+            }
+        }
+    }
+}
+
+static void drawTextCentered(const char* s, int y, int scale, uint32_t color) {
+    int len = (int)strlen(s);
+    int w = len * 8 * scale;
+    int x = (FB_W - w) / 2;
+    for (int i = 0; i < len; ++i) {
+        drawChar(x + i * 8 * scale, y, s[i], scale, color);
+        // small spacing is inherent: 8px cell includes gap
+    }
+}
+
+static void render_screen() {
+    if (!g_videoOk) return;
+
+    // gradient background
+    for (int y = 0; y < FB_H; ++y) {
+        float t = (float)y / (float)(FB_H - 1);
+        int r = (int)(26 + (10 - 26) * t);
+        int g = (int)(13 + (6 - 13) * t);
+        int b = (int)(58 + (24 - 58) * t);
+        uint32_t c = col((uint8_t)r, (uint8_t)g, (uint8_t)b);
+        uint32_t* row = g_fbStorage + (size_t)y * FB_W;
+        for (int x = 0; x < FB_W; ++x) row[x] = c;
+    }
+
+    drawTextCentered("DARK ZONE", 74, 5, col(212, 168, 255));
+    drawTextCentered("Photo Bridge", 158, 3, col(138, 122, 168));
+
+    int urlY = 430;
+    if (g_qrOk && g_qrSize > 0) {
+        int scale = 520 / g_qrSize;
+        if (scale < 6) scale = 6;
+        int qrPx = scale * g_qrSize;
+        int pad = 36;
+        int boxW = qrPx + pad * 2;
+        int boxX = (FB_W - boxW) / 2;
+        int boxY = 232;
+        fillRect(boxX - 12, boxY - 12, boxW + 24, boxW + 24, col(62, 32, 116));
+        fillRect(boxX, boxY, boxW, boxW, 0xFFFFFFFF);
+        int qx = boxX + pad;
+        int qy = boxY + pad;
+        for (int y = 0; y < g_qrSize; ++y) {
+            for (int x = 0; x < g_qrSize; ++x) {
+                if (qrcodegen_getModule(g_qr, x, y)) {
+                    fillRect(qx + x * scale, qy + y * scale, scale, scale, col(12, 8, 22));
+                }
+            }
+        }
+        urlY = boxY + boxW + 28;
+    }
+
+    const char* url = g_url.c_str();
+    int len = (int)strlen(url);
+    int s = 3;
+    while (s > 1 && len * 8 * s > 1600) --s;
+    drawTextCentered(url, urlY, s, col(212, 168, 255));
+
+    const char* mt = "MODE: IDLE";
+    uint32_t mc = col(138, 122, 168);
+    if (g_mode == "recv") {
+        mt = "MODE: RECEIVE  (PS4 > PHONE)";
+        mc = col(52, 199, 89);
+    } else if (g_mode == "send") {
+        mt = "MODE: SEND  (PHONE > PS4)";
+        mc = col(255, 159, 10);
+    }
+    drawTextCentered(mt, 978, 3, mc);
+}
+
+static void present_screen() {
+    if (g_videoOk) sceVideoOutSubmitFlip(g_video, 0, 0, 0);
+}
+
+static void init_video() {
+    g_video = sceVideoOutOpen(0, 0, 0, nullptr);
+    logf("video open=%d", g_video);
+    if (g_video < 0) return;
+
+    OrbisVideoOutBufferAttribute attr;
+    memset(&attr, 0, sizeof(attr));
+    // pixelFormat 0x80000000 = A8B8G8R8, aspect 1 = 16:9
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u, 1, FB_W, FB_H, FB_W);
+
+    void* bufs[1] = { (void*)g_fbStorage };
+    int r = sceVideoOutRegisterBuffers(g_video, 0, bufs, 1, &attr);
+    logf("register buffers=%d", r);
+    if (r < 0) {
+        sceVideoOutClose(g_video);
+        g_video = -1;
+        return;
+    }
+    g_videoOk = 1;
+}
+
+static void build_qr(const std::string& url) {
+    static uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
+    bool ok = qrcodegen_encodeText(url.c_str(), temp, g_qr,
+                                   qrcodegen_Ecc_MEDIUM,
+                                   qrcodegen_VERSION_MIN,
+                                   qrcodegen_VERSION_MAX,
+                                   qrcodegen_Mask_AUTO, true);
+    if (ok) {
+        g_qrSize = qrcodegen_getSize(g_qr);
+        g_qrOk = true;
+        logf("qr size=%d for %s", g_qrSize, url.c_str());
+    } else {
+        g_qrOk = false;
+        logf("qr encode failed");
     }
 }
 
@@ -170,8 +330,8 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
-.recv .upload{display:block}
-.send .browse{display:block}
+.recv .browse{display:block}
+.send .upload{display:block}
 .upload input{display:none}
 .upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700;transition:all .2s}
 .upload label:active{background:rgba(175,82,222,.25);transform:scale(.98)}
@@ -187,7 +347,7 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
-.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px}
+.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px;text-align:center}
 .url-text .label{display:block;font-size:10px;color:#8a7aa8;margin-bottom:4px;font-family:system-ui,sans-serif;letter-spacing:0}
 .url-text .link{color:#d4a8ff;font-weight:700;font-size:14px}
 .footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
@@ -247,12 +407,12 @@ async function setMode(m){await fetch('/mode?m='+m,{method:'POST'});poll()}
 function statusMsg(mode){
   const lang=document.documentElement.lang;
   if(lang==='en'){
-    if(mode==='recv')return '📥 Send photos from your phone to PS4';
-    if(mode==='send')return '📤 Tap a photo to download it to your phone';
+    if(mode==='recv')return '📥 Tap a photo to download it to your phone';
+    if(mode==='send')return '📤 Send photos from your phone to PS4';
     return '⏸️ Idle';
   }
-  if(mode==='recv')return '📥 أرسل صوراً من هاتفك إلى السوني';
-  if(mode==='send')return '📤 اضغط على صورة لتحميلها على هاتفك';
+  if(mode==='recv')return '📥 اضغط على صورة لتحميلها على هاتفك';
+  if(mode==='send')return '📤 أرسل صوراً من هاتفك إلى السوني';
   return '⏸️ التطبيق في وضع الانتظار';
 }
 async function poll(){
@@ -260,7 +420,7 @@ async function poll(){
     const r=await fetch('/state'),j=await r.json();
     root.className=j.mode;
     status.textContent=statusMsg(j.mode);
-    if(j.mode==='send'){
+    if(j.mode==='recv'){
       const g=$('#grid');g.innerHTML='';
       if(!j.files.length){
         g.innerHTML='<div class="empty">'+(
@@ -421,7 +581,7 @@ static void handle(int fd) {
     }
     else if (method=="POST" && target=="/mode") {
         auto m = qget(query,"m");
-        if (m=="recv"||m=="send"||m=="idle") { g_mode=m; logf("mode->%s",m.c_str()); }
+        set_mode(m.c_str());
         char junk[256]; size_t rem=clen;
         while (rem>0) { size_t w=rem<sizeof(junk)?rem:sizeof(junk);
             ssize_t s=recv(fd,junk,w,0); if (s<=0) break; rem-=(size_t)s; }
@@ -467,32 +627,39 @@ static std::string detect_ip() {
         }
         close(s);
     }
-    return "YOUR_PS4_IP";
+    return "192.168.1.100";
 }
 
 int main() {
-    // ─── EARLY BOOT LOG — before anything else so crashes are visible via FTP
     FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) {
-        fprintf(bf, "=== v5 boot ===\n");
-        fclose(bf);
-    }
+    if (bf) { fprintf(bf, "=== v6 boot ===\n"); fclose(bf); }
 
     self_heal();
-    logf("=== Dark Zone Photo Bridge v5 start ===");
+    logf("=== Dark Zone Photo Bridge v6 start ===");
+
+    init_video();
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
     std::string ip = detect_ip();
-    snprintf(g_notif, sizeof(g_notif),
-        "Dark Zone - http://%s:%d/", ip.c_str(), HTTP_PORT);
-    logf("URL: http://%s:%d/", ip.c_str(), HTTP_PORT);
-    sendNotification(g_notif);
+    g_url = "http://" + ip + ":" + std::to_string(HTTP_PORT) + "/";
+    logf("URL: %s", g_url.c_str());
+
+    build_qr(g_url);
+
+    if (g_videoOk) {
+        render_screen();
+        present_screen();
+        g_dirty = 0;
+    } else {
+        sendNotification(g_url.c_str());
+    }
 
     int pad = scePadOpen(-1, 0, 0, nullptr);
     logf("pad=%d", pad);
 
     bool run = true;
+    int ticks = 0;
     while (run) {
         fd_set fs; FD_ZERO(&fs); FD_SET(g_srv, &fs);
         timeval tv{0, 100000};
@@ -501,13 +668,21 @@ int main() {
             int c = accept(g_srv, (sockaddr*)&ca, &cl);
             if (c >= 0) handle(c);
         }
+        if (g_dirty) {
+            render_screen();
+            present_screen();
+            g_dirty = 0;
+        }
+        if (++ticks % 5 == 0) present_screen();
+
         if (pad >= 0) {
             OrbisPadData pd{};
             if (scePadReadState(pad, &pd) == 0) {
-                if (pd.buttons & ORBIS_PAD_BUTTON_CROSS)    { g_mode = "recv"; logf("mode->recv"); }
-                else if (pd.buttons & ORBIS_PAD_BUTTON_CIRCLE) { g_mode = "send"; logf("mode->send"); }
+                if (pd.buttons & ORBIS_PAD_BUTTON_CROSS)    { set_mode("recv"); }
+                else if (pd.buttons & ORBIS_PAD_BUTTON_CIRCLE) { set_mode("send"); }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_SQUARE) {
-                    sendNotification(g_notif);
+                    if (g_videoOk) { g_dirty = 1; }
+                    else sendNotification(g_url.c_str());
                 }
                 else if (pd.buttons & ORBIS_PAD_BUTTON_TRIANGLE) { run = false; }
                 sceKernelUsleep(150000);
@@ -524,18 +699,18 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 5.00
-TITLE_ID   := DARK00003
-CONTENT_ID := IV0000-DARK00003_00-DARKZONE00000005
+VERSION    := 6.00
+TITLE_ID   := DARK00004
+CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
 
-LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
+LIBS := -lc -lkernel -lScePad -lSceNet -lSceVideoOut -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
 
 TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
 PROJDIR   := $(notdir $(CURDIR))
 INTDIR    := $(PROJDIR)/x64/Debug
 
-OBJS := $(INTDIR)/main.o
+OBJS := $(INTDIR)/main.o $(INTDIR)/qrcodegen.o
 
 BIN     := $(TOOLCHAIN)/bin/linux
 PKGTOOL := $(BIN)/PkgTool.Core
@@ -549,6 +724,8 @@ CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS
 CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
             -fno-exceptions -fno-rtti \
             -include /app/compat.h
+CFLAGS_C := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c \
+            -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
 LDFLAGS := -m elf_x86_64 -pie --script $(LINKX) --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib $(LIBS) $(CRT1)
 
@@ -584,8 +761,11 @@ eboot.bin: $(OBJS)
 >$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
 >$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
 
-$(INTDIR)/main.o: main.cpp icon_data.h
+$(INTDIR)/main.o: main.cpp icon_data.h font_data.h qrcodegen.h
 >$(CCX) $(CXXFLAGS) -o $@ $<
+
+$(INTDIR)/qrcodegen.o: qrcodegen.c qrcodegen.h
+>$(CC) $(CFLAGS_C) -o $@ $<
 MK_EOF
 
 # ─────────────────────────────────────── icon0.png + icon_data.h
@@ -611,6 +791,45 @@ RUN mkdir -p sce_sys/about && \
     python3 make_icon.py && \
     xxd -i sce_sys/icon0.png > icon_data.h && \
     head -2 icon_data.h
+
+# ─────────────────────────────────────── runtime QR library (nayuki C)
+RUN wget -q -O qrcodegen.h https://raw.githubusercontent.com/nayuki/QR-Code-generator/master/c/qrcodegen.h && \
+    wget -q -O qrcodegen.c https://raw.githubusercontent.com/nayuki/QR-Code-generator/master/c/qrcodegen.c && \
+    test -s qrcodegen.h && test -s qrcodegen.c && ls -l qrcodegen.*
+
+# ─────────────────────────────────────── bitmap font for framebuffer text
+RUN cat > make_font.py << 'PY_EOF'
+from PIL import Image, ImageDraw, ImageFont
+W, H = 8, 12
+font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf', 10)
+rows_all = []
+for code in range(32, 127):
+    ch = chr(code)
+    im = Image.new('L', (W, H), 0)
+    d = ImageDraw.Draw(im)
+    if ch != ' ':
+        bbox = d.textbbox((0, 0), ch, font=font)
+        w = bbox[2] - bbox[0]; h = bbox[3] - bbox[1]
+        ox = (W - w) // 2 - bbox[0]
+        oy = (H - h) // 2 - bbox[1]
+        d.text((ox, oy), ch, fill=255, font=font)
+    rows = []
+    for y in range(H):
+        b = 0
+        for x in range(W):
+            if im.getpixel((x, y)) > 100:
+                b |= 1 << (7 - x)
+        rows.append(b)
+    rows_all.append(rows)
+with open('font_data.h', 'w') as f:
+    f.write('static const unsigned char font8x12[95][12] = {\n')
+    for rows in rows_all:
+        f.write('  {' + ','.join('0x%02X' % b for b in rows) + '},\n')
+    f.write('};\n')
+print('font_data.h generated')
+PY_EOF
+
+RUN python3 make_font.py && head -5 font_data.h
 
 # ─────────────────────────────────────── mandatory support modules + right.sprx
 RUN set -eux; \
@@ -734,8 +953,8 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
 .send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
 .upload,.browse{display:none}
-.recv .upload{display:block}
-.send .browse{display:block}
+.recv .browse{display:block}
+.send .upload{display:block}
 .upload input{display:none}
 .upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700}
 .upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
@@ -748,7 +967,7 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
 #qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
 #qrcode img{display:block;width:200px;height:200px}
-.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px}
+.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px;text-align:center}
 .url-text .label{display:block;font-size:10px;color:#8a7aa8;margin-bottom:4px;font-family:system-ui,sans-serif;letter-spacing:0}
 .url-text .link{color:#d4a8ff;font-weight:700;font-size:14px}
 .footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
@@ -757,7 +976,7 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
 .preview-badge{display:inline-block;background:#af52de;color:#fff;padding:4px 12px;border-radius:12px;font-size:11px;font-weight:700;margin-bottom:8px}
 </style>
 <button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
-<div id="root" class="send">
+<div id="root" class="recv">
   <div class="header">
     <div class="preview-badge">معاينة — Preview</div>
     <img src="__LOGO__" class="logo" alt="Dark Zone">
@@ -765,9 +984,9 @@ h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5
     <p class="subtitle"><span class="ar">جسر الصور — PS4 Photo Bridge</span><span class="en">Photo Bridge — PS4</span></p>
   </div>
   <div class="modes">
-    <button data-mode="recv"><span class="ar">📥 استقبال</span><span class="en">📥 Receive</span></button>
+    <button data-mode="recv" class="active"><span class="ar">📥 استقبال</span><span class="en">📥 Receive</span></button>
     <button data-mode="idle"><span class="ar">⏸️ إيقاف</span><span class="en">⏸️ Stop</span></button>
-    <button data-mode="send" class="active"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
+    <button data-mode="send"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
   </div>
   <div id="status"></div>
   <div class="upload">
@@ -807,15 +1026,15 @@ function toggleLang(){ applyLang(document.documentElement.lang==='ar'?'en':'ar')
 function statusMsg(mode){
   const lang=document.documentElement.lang;
   if(lang==='en'){
-    if(mode==='recv')return '📥 Send photos from your phone to PS4';
-    if(mode==='send')return '📤 Tap a photo to download it to your phone';
+    if(mode==='recv')return '📥 Tap a photo to download it to your phone';
+    if(mode==='send')return '📤 Send photos from your phone to PS4';
     return '⏸️ Idle';
   }
-  if(mode==='recv')return '📥 أرسل صوراً من هاتفك إلى السوني';
-  if(mode==='send')return '📤 اضغط على صورة لتحميلها على هاتفك';
+  if(mode==='recv')return '📥 اضغط على صورة لتحميلها على هاتفك';
+  if(mode==='send')return '📤 أرسل صوراً من هاتفك إلى السوني';
   return '⏸️ التطبيق في وضع الانتظار';
 }
-let curMode='send';
+let curMode='recv';
 function updateStatus(){ status.textContent=statusMsg(curMode); }
 document.querySelectorAll('.modes button').forEach(b=>{
   b.onclick=()=>{
@@ -887,7 +1106,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v5</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v6</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
