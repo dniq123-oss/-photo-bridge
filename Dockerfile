@@ -73,6 +73,7 @@ RUN cat > main.cpp << 'CPP_EOF'
 #define PHOTOS_DIR "/data/photos"
 #define LOG_FILE   "/data/photo_bridge.log"
 #define ICON_FILE  "/data/icon0.png"
+#define BOOT_LOG   "/data/boot.log"
 #define HTTP_PORT  8080
 
 static int         g_srv = -1;
@@ -94,6 +95,55 @@ static void sendNotification(const char* msg) {
     if (n > 1023) n = 1023;
     memcpy(req.message, msg, n);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+static bool file_exists(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (f) { fclose(f); return true; }
+    return false;
+}
+
+static long file_size(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fclose(f);
+    return sz;
+}
+
+// Self-heal: ensure /data dirs exist, icon valid, logs sane
+static void self_heal() {
+    mkdir("/data", 0777);
+    mkdir(PHOTOS_DIR, 0777);
+
+    // Icon: if missing OR size mismatch (corrupt/truncated), rewrite from embedded blob
+    long isz = file_size(ICON_FILE);
+    if (isz <= 0 || (size_t)isz != sce_sys_icon0_png_len) {
+        FILE* out = fopen(ICON_FILE, "wb");
+        if (out) {
+            fwrite(sce_sys_icon0_png, 1, sce_sys_icon0_png_len, out);
+            fclose(out);
+            logf("heal: icon0.png restored (%zu bytes)", sce_sys_icon0_png_len);
+        }
+    }
+
+    // Log: if absurdly large (corrupt spam), truncate to fresh file
+    long lsz = file_size(LOG_FILE);
+    if (lsz > (4 * 1024 * 1024)) {
+        FILE* t = fopen(LOG_FILE, "wb");
+        if (t) fclose(t);
+        logf("heal: log truncated (was %ld bytes)", lsz);
+    }
+
+    // Photos dir sanity — recreate if somehow gone
+    DIR* d = opendir(PHOTOS_DIR);
+    if (!d) {
+        mkdir(PHOTOS_DIR, 0777);
+        logf("heal: photos dir recreated");
+    } else {
+        closedir(d);
+    }
 }
 
 static const char UI[] = R"UI(<!doctype html>
@@ -420,20 +470,16 @@ static std::string detect_ip() {
     return "YOUR_PS4_IP";
 }
 
-static void write_embedded_icon() {
-    FILE* check = fopen(ICON_FILE, "rb");
-    if (check) { fclose(check); return; }
-    FILE* out = fopen(ICON_FILE, "wb");
-    if (out) {
-        fwrite(sce_sys_icon0_png, 1, sce_sys_icon0_png_len, out);
-        fclose(out);
-    }
-}
-
 int main() {
-    mkdir("/data",0777); mkdir(PHOTOS_DIR,0777);
-    write_embedded_icon();
-    logf("=== Dark Zone Photo Bridge v3 start ===");
+    // ─── EARLY BOOT LOG — before anything else so crashes are visible via FTP
+    FILE* bf = fopen(BOOT_LOG, "a");
+    if (bf) {
+        fprintf(bf, "=== v5 boot ===\n");
+        fclose(bf);
+    }
+
+    self_heal();
+    logf("=== Dark Zone Photo Bridge v5 start ===");
 
     if (!start_server()) { logf("server start failed"); return 1; }
 
@@ -478,9 +524,9 @@ CPP_EOF
 RUN cat > Makefile << 'MK_EOF'
 .RECIPEPREFIX = >
 TITLE      := Dark Zone
-VERSION    := 3.00
-TITLE_ID   := DARK00001
-CONTENT_ID := IV0000-DARK00001_00-DARKZONE00000003
+VERSION    := 5.00
+TITLE_ID   := DARK00003
+CONTENT_ID := IV0000-DARK00003_00-DARKZONE00000005
 
 LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
 EXTRAFLAGS := -std=c++20
@@ -517,7 +563,7 @@ all: darkzone.pkg
 darkzone.pkg: pkg.gp4
 >$(PKGTOOL) pkg_build $< .
 
-pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png
+pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx
 >$(GP4) -out $@ --content-id=$(CONTENT_ID) --files "$^"
 
 sce_sys/param.sfo: Makefile
@@ -561,15 +607,60 @@ print('icon0.png generated')
 PY_EOF
 
 RUN mkdir -p sce_sys/about && \
-    wget -q -O sce_sys/about/right.sprx \
-      https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/raw/main/samples/hello_world/sce_sys/about/right.sprx || \
-    printf '\x00\x00\x00\x00' > sce_sys/about/right.sprx; \
     python3 make_icon.py && \
     xxd -i sce_sys/icon0.png > icon_data.h && \
     head -2 icon_data.h
 
+# ─────────────────────────────────────── mandatory support modules + right.sprx
+RUN set -eux; \
+    mkdir -p sce_module sce_sys/about; \
+    LIBC_SRC=""; FIOS_SRC=""; RIGHT_SRC=""; \
+    for d in "${OO_PS4_TOOLCHAIN}/src/modules" "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_module"; do \
+        if [ -z "$LIBC_SRC" ] && [ -f "$d/libc.prx" ]; then LIBC_SRC="$d/libc.prx"; fi; \
+        if [ -z "$FIOS_SRC" ] && [ -f "$d/libSceFios2.prx" ]; then FIOS_SRC="$d/libSceFios2.prx"; fi; \
+    done; \
+    for d in "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_sys/about" "${OO_PS4_TOOLCHAIN}/sce_sys/about"; do \
+        if [ -z "$RIGHT_SRC" ] && [ -f "$d/right.sprx" ]; then RIGHT_SRC="$d/right.sprx"; fi; \
+    done; \
+    fetch() { \
+        out="$1"; shift; \
+        for u in "$@"; do \
+            if wget -q -O "$out" "$u" && [ -s "$out" ]; then return 0; fi; \
+        done; \
+        rm -f "$out"; return 1; \
+    }; \
+    if [ -n "$LIBC_SRC" ]; then cp "$LIBC_SRC" sce_module/libc.prx; else \
+        fetch sce_module/libc.prx \
+          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/v0.5.4/samples/hello_world/sce_module/libc.prx" \
+          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/main/samples/hello_world/sce_module/libc.prx"; \
+    fi; \
+    if [ -n "$FIOS_SRC" ]; then cp "$FIOS_SRC" sce_module/libSceFios2.prx; else \
+        fetch sce_module/libSceFios2.prx \
+          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/v0.5.4/samples/hello_world/sce_module/libSceFios2.prx" \
+          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/main/samples/hello_world/sce_module/libSceFios2.prx"; \
+    fi; \
+    if [ -n "$RIGHT_SRC" ]; then cp "$RIGHT_SRC" sce_sys/about/right.sprx; else \
+        fetch sce_sys/about/right.sprx \
+          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/v0.5.4/samples/hello_world/sce_sys/about/right.sprx" \
+          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/main/samples/hello_world/sce_sys/about/right.sprx"; \
+    fi; \
+    test -s sce_module/libc.prx; \
+    test -s sce_module/libSceFios2.prx; \
+    test -s sce_sys/about/right.sprx; \
+    ls -l sce_module sce_sys/about
+
 # ─────────────────────────────────────── build pkg
 RUN make -j
+
+# ─────────────────────────────────────── verify inner PFS contents
+RUN set -eux; \
+    rm -rf /tmp/pkgcheck; mkdir -p /tmp/pkgcheck; \
+    /opt/orbis/bin/linux/PkgTool.Core pkg_extract darkzone.pkg /tmp/pkgcheck; \
+    find /tmp/pkgcheck -type f | sort; \
+    find /tmp/pkgcheck -name libc.prx | grep -q .; \
+    find /tmp/pkgcheck -name libSceFios2.prx | grep -q .; \
+    find /tmp/pkgcheck -name right.sprx | grep -q .; \
+    ls -l darkzone.pkg
 
 # ─────────────────────────────────────── preview generator (8 images)
 RUN cat > make_preview.py << 'PY_EOF'
@@ -793,7 +884,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 pass
             body = ("<html><body style='font-family:sans-serif;padding:20px;"
                     "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v3</h1>")
+                    "<h1 style='color:#d4a8ff'>Dark Zone v5</h1>")
             body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
             for f in pkgs:
                 body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
