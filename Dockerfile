@@ -24,10 +24,12 @@ import pathlib
 ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
 SRC.mkdir(parents=True, exist_ok=True)
 
-# ─── compat.h — يعرّف locale_t و isascii و fdopen
+# ─── compat.h — locale_t + isascii + fdopen + all *_l ctype stubs
 (SRC / "compat.h").write_text(r'''#pragma once
 #include <stdint.h>
 #include <stdio.h>
+#include <ctype.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +48,22 @@ static inline int isascii(int c) {
 #ifndef fdopen
 FILE *fdopen(int fd, const char *mode);
 #endif
+
+/* libc++ locale stubs — musl doesn't ship *_l by default */
+static inline int isalpha_l (int c, locale_t l) { (void)l; return isalpha(c);  }
+static inline int isalnum_l (int c, locale_t l) { (void)l; return isalnum(c);  }
+static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\t'); }
+static inline int iscntrl_l (int c, locale_t l) { (void)l; return iscntrl(c);  }
+static inline int isdigit_l (int c, locale_t l) { (void)l; return isdigit(c);  }
+static inline int isgraph_l (int c, locale_t l) { (void)l; return isgraph(c);  }
+static inline int islower_l (int c, locale_t l) { (void)l; return islower(c);  }
+static inline int isprint_l (int c, locale_t l) { (void)l; return isprint(c);  }
+static inline int ispunct_l (int c, locale_t l) { (void)l; return ispunct(c);  }
+static inline int isspace_l (int c, locale_t l) { (void)l; return isspace(c);  }
+static inline int isupper_l (int c, locale_t l) { (void)l; return isupper(c);  }
+static inline int isxdigit_l(int c, locale_t l) { (void)l; return isxdigit(c); }
+static inline int tolower_l (int c, locale_t l) { (void)l; return tolower(c);  }
+static inline int toupper_l (int c, locale_t l) { (void)l; return toupper(c);  }
 
 #ifdef __cplusplus
 }
@@ -166,12 +184,13 @@ private:
     static std::string trim(const std::string& s);
     static std::string lower(std::string s);
     static bool isDirectory(const std::string& path);
+    static std::string num(int n);
     std::string signature();
     std::string m_sig;
 };
 ''')
 
-# ─── scanner.cpp — raw FILE*, no fstream
+# ─── scanner.cpp — no <sstream>, manual concat
 (SRC / "scanner.cpp").write_text(r'''#include "scanner.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -180,7 +199,6 @@ private:
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <sstream>
 
 std::string Scanner::trim(const std::string& s) {
     size_t a = 0, b = s.size();
@@ -197,6 +215,11 @@ bool Scanner::isDirectory(const std::string& path) {
     struct stat st;
     if (stat(path.c_str(), &st) != 0) return false;
     return S_ISDIR(st.st_mode);
+}
+std::string Scanner::num(int n) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", n);
+    return std::string(buf);
 }
 std::vector<std::string> Scanner::listSubdirs(const std::string& dir) {
     std::vector<std::string> out;
@@ -252,13 +275,16 @@ void Scanner::scanDir(const std::string& dir, std::vector<Entry>& out, bool want
     }
 }
 std::string Scanner::signature() {
-    std::ostringstream ss;
-    ss << vehicles.size() << "," << maps.size() << "," << peds.size() << "," << anims.size();
-    for (auto& v : vehicles) ss << "|" << v.name << ":" << v.model;
-    for (auto& m : maps)     ss << "|" << m.name << ":" << m.x << "," << m.y;
-    for (auto& p : peds)     ss << "|" << p.name << ":" << p.model;
-    for (auto& a : anims)    ss << "|" << a.name << ":" << a.model;
-    return ss.str();
+    std::string s;
+    s += num((int)vehicles.size()); s += ",";
+    s += num((int)maps.size());     s += ",";
+    s += num((int)peds.size());     s += ",";
+    s += num((int)anims.size());
+    for (auto& v : vehicles) { s += "|"; s += v.name; s += ":"; s += v.model; }
+    for (auto& m : maps)     { s += "|"; s += m.name; s += ":"; s += num((int)m.x); s += ","; s += num((int)m.y); }
+    for (auto& p : peds)     { s += "|"; s += p.name; s += ":"; s += p.model; }
+    for (auto& a : anims)    { s += "|"; s += a.name; s += ":"; s += a.model; }
+    return s;
 }
 bool Scanner::scanAll(const std::string& root) {
     vehicles.clear(); maps.clear(); peds.clear(); anims.clear();
@@ -290,7 +316,6 @@ public:
 };
 ''')
 
-# ─── settings.cpp — raw FILE*
 (SRC / "settings.cpp").write_text(r'''#include "settings.hpp"
 #include <stdio.h>
 #include <sys/stat.h>
@@ -524,18 +549,24 @@ static std::string g_root = "/data/DARKZONE";
 enum class Screen { Root, Vehicles, Maps, Peds, Anims };
 static Screen g_screen = Screen::Root;
 
+static std::string i2s(int n) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", n);
+    return std::string(buf);
+}
+
 static void buildRoot() {
     std::vector<Item> v;
-    v.push_back({ "VEHICLES",   std::to_string(g_scan.vehicles.size()) + " mods", !g_scan.vehicles.empty() });
-    v.push_back({ "MAPS",       std::to_string(g_scan.maps.size())     + " spots", !g_scan.maps.empty() });
-    v.push_back({ "PEDS",       std::to_string(g_scan.peds.size())     + " mods", !g_scan.peds.empty() });
-    v.push_back({ "ANIMATIONS", std::to_string(g_scan.anims.size())    + " anims", !g_scan.anims.empty() });
+    v.push_back({ "VEHICLES",   i2s((int)g_scan.vehicles.size()) + " mods", !g_scan.vehicles.empty() });
+    v.push_back({ "MAPS",       i2s((int)g_scan.maps.size())     + " spots", !g_scan.maps.empty() });
+    v.push_back({ "PEDS",       i2s((int)g_scan.peds.size())     + " mods", !g_scan.peds.empty() });
+    v.push_back({ "ANIMATIONS", i2s((int)g_scan.anims.size())    + " anims", !g_scan.anims.empty() });
     v.push_back({ "RELOAD",     "rescan folder now", true });
     g_ui.setItems(std::move(v));
     g_ui.cursor = std::min(g_set.cursorRoot, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
     g_ui.subtitle = "DARK ZONE";
-    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_ui.count = "1 / " + i2s((int)g_ui.items.size());
     g_screen = Screen::Root;
 }
 static void buildVehicles() {
@@ -546,7 +577,7 @@ static void buildVehicles() {
     g_ui.cursor = std::min(g_set.cursorVehicles, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
     g_ui.subtitle = "VEHICLES";
-    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_ui.count = "1 / " + i2s((int)g_ui.items.size());
     g_screen = Screen::Vehicles;
 }
 static void buildMaps() {
@@ -557,7 +588,7 @@ static void buildMaps() {
     g_ui.cursor = std::min(g_set.cursorMaps, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
     g_ui.subtitle = "MAPS";
-    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_ui.count = "1 / " + i2s((int)g_ui.items.size());
     g_screen = Screen::Maps;
 }
 static void buildPeds() {
@@ -568,7 +599,7 @@ static void buildPeds() {
     g_ui.cursor = std::min(g_set.cursorPeds, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
     g_ui.subtitle = "PEDS";
-    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_ui.count = "1 / " + i2s((int)g_ui.items.size());
     g_screen = Screen::Peds;
 }
 static void buildAnims() {
@@ -579,7 +610,7 @@ static void buildAnims() {
     g_ui.cursor = std::min(g_set.cursorAnims, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
     g_ui.subtitle = "ANIMATIONS";
-    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_ui.count = "1 / " + i2s((int)g_ui.items.size());
     g_screen = Screen::Anims;
 }
 static void rememberCursor() {
@@ -594,10 +625,10 @@ static void rememberCursor() {
 static void doRescan(bool announce) {
     g_scan.scanAll(g_root);
     if (announce) {
-        std::string m = std::to_string(g_scan.vehicles.size()) + " vehicles, "
-                      + std::to_string(g_scan.maps.size())     + " maps, "
-                      + std::to_string(g_scan.peds.size())     + " peds, "
-                      + std::to_string(g_scan.anims.size())    + " anims";
+        std::string m = i2s((int)g_scan.vehicles.size()) + " vehicles, "
+                      + i2s((int)g_scan.maps.size())     + " maps, "
+                      + i2s((int)g_scan.peds.size())     + " peds, "
+                      + i2s((int)g_scan.anims.size())    + " anims";
         dz_toast("DARK ZONE", m.c_str());
     }
     if (g_ui.open && g_screen == Screen::Root) buildRoot();
@@ -732,9 +763,6 @@ PYEOF
 
 RUN cd /app/dz && make -j 2>&1 | tee /tmp/build.log; test -f /app/dz/darkzone.sprx
 
-# ═════════════════════════════════════════════════════════════
-#   STAGE — DARKZONE folder + plugins.ini + README
-# ═════════════════════════════════════════════════════════════
 RUN set -eux; \
     STAGE=/app/stage/DARKZONE; \
     mkdir -p $STAGE/vehicles $STAGE/maps $STAGE/peds $STAGE/anims $STAGE/settings; \
