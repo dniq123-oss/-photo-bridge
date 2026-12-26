@@ -142,19 +142,21 @@ private:
     static bool readManifest(const std::string& dir, Entry& e, bool want_coords);
     static std::string trim(const std::string& s);
     static std::string lower(std::string s);
+    static bool isDirectory(const std::string& path);
     std::string signature();
     std::string m_sig;
 };
 ''')
 
+# scanner.cpp — POSIX dirent, no std::filesystem
 (SRC / "scanner.cpp").write_text(r'''#include "scanner.hpp"
-#include <filesystem>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <fstream>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
-namespace fs = std::filesystem;
 
 std::string Scanner::trim(const std::string& s) {
     size_t a = 0, b = s.size();
@@ -167,24 +169,34 @@ std::string Scanner::lower(std::string s) {
                    [](unsigned char c){ return (char)std::tolower(c); });
     return s;
 }
+bool Scanner::isDirectory(const std::string& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+}
 std::vector<std::string> Scanner::listSubdirs(const std::string& dir) {
     std::vector<std::string> out;
-    std::error_code ec;
-    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return out;
-    for (auto& d : fs::directory_iterator(dir, ec))
-        if (d.is_directory()) out.push_back(d.path().string());
+    DIR* d = opendir(dir.c_str());
+    if (!d) return out;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string p = dir + "/" + ent->d_name;
+        if (isDirectory(p)) out.push_back(p);
+    }
+    closedir(d);
     std::sort(out.begin(), out.end());
     return out;
 }
 bool Scanner::readManifest(const std::string& dir, Entry& e, bool want_coords) {
-    fs::path mp = fs::path(dir) / "mod.txt";
-    std::ifstream f(mp);
+    std::string mp = dir + "/mod.txt";
+    std::ifstream f(mp.c_str());
     if (!f) return false;
     std::string line;
     while (std::getline(f, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
-        auto eq = line.find('=');
+        size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = lower(trim(line.substr(0, eq)));
         std::string v = trim(line.substr(eq + 1));
@@ -206,7 +218,8 @@ void Scanner::scanDir(const std::string& dir, std::vector<Entry>& out, bool want
     for (auto& sub : listSubdirs(dir)) {
         Entry e;
         if (!readManifest(sub, e, want_coords)) {
-            e.name = fs::path(sub).filename().string();
+            size_t pos = sub.find_last_of('/');
+            e.name = (pos == std::string::npos) ? sub : sub.substr(pos + 1);
             e.model = e.name;
         }
         if (e.model.empty() && !want_coords) e.model = e.name;
@@ -252,12 +265,14 @@ public:
 };
 ''')
 
+# settings.cpp — mkdir, no std::filesystem
 (SRC / "settings.cpp").write_text(r'''#include "settings.hpp"
 #include <fstream>
-#include <filesystem>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <cctype>
 #include <algorithm>
+
 static std::string tr(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace((unsigned char)s[a])) ++a;
@@ -265,12 +280,13 @@ static std::string tr(const std::string& s) {
     return s.substr(a, b - a);
 }
 void Settings::load() {
-    std::ifstream f(root + "/settings/config.txt");
+    std::string path = root + "/settings/config.txt";
+    std::ifstream f(path.c_str());
     if (!f) return;
     std::string line;
     while (std::getline(f, line)) {
         line = tr(line);
-        auto eq = line.find('=');
+        size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = tr(line.substr(0, eq));
         std::string v = tr(line.substr(eq + 1));
@@ -283,9 +299,10 @@ void Settings::load() {
     }
 }
 void Settings::save() {
-    std::error_code ec;
-    std::filesystem::create_directories(root + "/settings", ec);
-    std::ofstream f(root + "/settings/config.txt");
+    std::string dir = root + "/settings";
+    mkdir(dir.c_str(), 0777); // ignore error if exists
+    std::string path = dir + "/config.txt";
+    std::ofstream f(path.c_str());
     if (!f) return;
     f << "font=" << font_id << "\n";
     f << "cursorRoot=" << cursorRoot << "\n";
@@ -664,10 +681,11 @@ SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp
 OBJS := $(SRCS:.cpp=.o)
 INCLUDES := -I$(OO_PS4_TOOLCHAIN)/include -I$(OO_PS4_TOOLCHAIN)/include/c++/v1 -Isrc
 CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
-            -fno-exceptions -fno-rtti -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES)
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+            -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES)
 LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
-            -L$(OO_PS4_TOOLCHAIN)/lib -lkernel -lScePad -lc++ -lc++abi \
-            $(OO_PS4_TOOLCHAIN)/lib/crt1.o
+            -L$(OO_PS4_TOOLCHAIN)/lib $(OO_PS4_TOOLCHAIN)/lib/libc++.a \
+            -lSceLibcInternal -lkernel -lScePad
 all: $(TARGET).sprx
 %.o: %.cpp
 	clang++ $(CFLAGS) -c $< -o $@
