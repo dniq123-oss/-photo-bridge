@@ -657,16 +657,16 @@ extern "C" int module_stop(size_t args, const void* argp) {
 }
 ''')
 
+# ─── MAKE FILE (FIXED) ──────────────────────────────────────
 (ROOT / "Makefile").write_text(r'''TARGET           := darkzone
 OO_PS4_TOOLCHAIN := /opt/orbis
 SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp src/gta_native.cpp
 OBJS := $(SRCS:.cpp=.o)
 INCLUDES := -I$(OO_PS4_TOOLCHAIN)/include -I$(OO_PS4_TOOLCHAIN)/include/c++/v1 -Isrc
 CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
-            -fno-exceptions -fno-rtti -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES) \
-            -include $(OO_PS4_TOOLCHAIN)/include/orbis/__compat.h
-LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x --eh-frame-hdr \
-            -L$(OO_PS4_TOOLCHAIN)/lib -lc -lkernel -lc++ -lc++abi \
+            -fno-exceptions -fno-rtti -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES)
+LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
+            -L$(OO_PS4_TOOLCHAIN)/lib -lkernel -lScePad -lc++ -lc++abi \
             $(OO_PS4_TOOLCHAIN)/lib/crt1.o
 all: $(TARGET).sprx
 %.o: %.cpp
@@ -715,7 +715,6 @@ RUN set -eux; \
         printf "name=%s\nx=%s\ny=%s\nz=%s\nh=0\n" "$name" "$x" "$y" "$z" > $STAGE/maps/$dir/mod.txt; \
     done; \
     \
-    # sample Arabic map
     mkdir -p $STAGE/maps/almatar; \
     printf 'name=المطار الدولي\nx=-1034.6\ny=-2733.6\nz=13.9\nh=0\n' > $STAGE/maps/almatar/mod.txt; \
     \
