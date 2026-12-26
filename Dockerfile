@@ -1,4 +1,5 @@
 FROM ubuntu:22.04
+SHELL ["/bin/bash", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -736,7 +737,6 @@ extern "C" int module_stop(size_t args, const void* argp) {
     return 0;
 }
 
-// main() required by crt1.o when linking with -pie
 extern "C" int main(int argc, char** argv) {
     (void)argc; (void)argv;
     return 0;
