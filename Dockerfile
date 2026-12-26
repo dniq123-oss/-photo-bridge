@@ -1,1051 +1,820 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
+# ─── dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang lld make git wget ca-certificates python3 python3-pil zip xxd \
-    libssl3 libicu70 fonts-dejavu-core \
+    clang lld make wget ca-certificates python3 zip \
     && rm -rf /var/lib/apt/lists/*
 
-RUN echo "deb http://archive.ubuntu.com/ubuntu focal main" > /etc/apt/sources.list.d/focal.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends libssl1.1 && \
-    rm /etc/apt/sources.list.d/focal.list && \
-    rm -rf /var/lib/apt/lists/* && \
-    ldconfig
-
-# OpenOrbis PS4 Toolchain v0.5.4
+# ─── OpenOrbis PS4 Toolchain v0.5.4
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
-    mkdir -p /tmp/orbis_extract; \
-    tar -xzf /tmp/orbis.tar.gz -C /tmp/orbis_extract; \
-    ORBIS_ROOT=$(find /tmp/orbis_extract -path '*/include/orbis/libkernel.h' | head -1 | xargs -r dirname | xargs -r dirname | xargs -r dirname); \
+    mkdir -p /tmp/x; \
+    tar -xzf /tmp/orbis.tar.gz -C /tmp/x; \
+    ROOT=$(find /tmp/x -path '*/include/orbis/libkernel.h' | head -1 | xargs -r dirname | xargs -r dirname | xargs -r dirname); \
     mkdir -p /opt/orbis; \
-    cp -a "$ORBIS_ROOT"/. /opt/orbis/; \
-    chmod +x /opt/orbis/bin/linux/*; \
-    rm -rf /tmp/orbis_extract /tmp/orbis.tar.gz
+    cp -a "$ROOT"/. /opt/orbis/; \
+    chmod +x /opt/orbis/bin/linux/* 2>/dev/null || true; \
+    rm -rf /tmp/x /tmp/orbis.tar.gz
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
 
-# ─────────────────────────────────────── compat.h
-RUN cat > compat.h << 'H_EOF'
-#pragma once
-#include <sys/time.h>
-#include <errno.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
-int nanosleep(const struct timespec* req, struct timespec* rem);
-unsigned int sleep(unsigned int seconds);
-int usleep(unsigned int usec);
-#ifdef __cplusplus
-}
-#endif
-H_EOF
+# ═════════════════════════════════════════════════════════════
+#   SOURCES
+# ═════════════════════════════════════════════════════════════
+RUN python3 - << 'PYEOF'
+import pathlib
+ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
+SRC.mkdir(parents=True, exist_ok=True)
 
-# ─────────────────────────────────────── main.cpp
-RUN cat > main.cpp << 'CPP_EOF'
-#include <orbis/libkernel.h>
-#include <orbis/Pad.h>
+(SRC / "gta_native.cpp").write_text(r'''#include <cstdint>
+extern "C" void     nativeInit(uint64_t h)   { (void)h; }
+extern "C" void     nativePush64(uint64_t v) { (void)v; }
+extern "C" uint64_t nativeCall()             { return 0; }
+''')
 
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/time.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <dirent.h>
-#include <fcntl.h>
-
-#include <cstdio>
-#include <cstring>
-#include <cstdlib>
+(SRC / "gta_native.hpp").write_text(r'''#pragma once
 #include <cstdint>
-#include <cstdarg>
-#include <string>
-#include <vector>
-#include <algorithm>
-
-#include "icon_data.h"
-
-#define PHOTOS_DIR       "/data/photos"
-#define SYS_PHOTO_DIR    "/user/av_contents/photo"
-#define LOG_FILE         "/data/photo_bridge.log"
-#define ICON_FILE        "/data/icon0.png"
-#define BOOT_LOG         "/data/boot.log"
-#define HTTP_PORT        8080
-#define DZ_PREFIX        "DARK00004_"
-
-static int         g_srv = -1;
-static std::string g_mode = "idle";
-static char        g_notif[256] = {0};
-static uint64_t    g_last_notif_tick = 0;
-
-static void logf(const char* fmt, ...) {
-    FILE* f = fopen(LOG_FILE, "a");
-    if (!f) return;
-    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fputc('\n', f); fclose(f);
+extern "C" {
+    void     nativeInit(uint64_t hash);
+    void     nativePush64(uint64_t value);
+    uint64_t nativeCall();
 }
+inline uint32_t joaat(const char* s) {
+    uint32_t h = 0;
+    while (*s) { h += (uint8_t)*s++; h += h << 10; h ^= h >> 6; }
+    h += h << 3; h ^= h >> 11; h += h << 15;
+    return h;
+}
+''')
 
-static void rotate_log_if_needed() {
-    long sz = 0;
-    FILE* f = fopen(LOG_FILE, "rb");
-    if (f) { fseek(f, 0, SEEK_END); sz = ftell(f); fclose(f); }
-    if (sz > 1024 * 1024) {
-        FILE* out = fopen(LOG_FILE, "wb");
-        if (out) {
-            fprintf(out, "=== log rotated (was %ld bytes) ===\n", sz);
-            fclose(out);
-        }
+(SRC / "natives.hpp").write_text(r'''#pragma once
+#include <cstdint>
+namespace NAT {
+constexpr uint64_t PLAYER_PED_ID                  = 0xD80958FC74E988A6;
+constexpr uint64_t SET_ENTITY_COORDS              = 0x06843DA7060A026B;
+constexpr uint64_t SET_ENTITY_HEADING             = 0x8E2530AA8ADA980E;
+constexpr uint64_t REQUEST_MODEL                  = 0x963D27A58DF860AC;
+constexpr uint64_t HAS_MODEL_LOADED               = 0x98A4EB5D89A0C952;
+constexpr uint64_t SET_MODEL_AS_NO_LONGER_NEEDED  = 0xE532F5D78798DAAB;
+constexpr uint64_t CREATE_PED                     = 0xD49F9B0955C367DE;
+constexpr uint64_t CREATE_VEHICLE                 = 0xAF35D0D2583051B0;
+constexpr uint64_t DELETE_VEHICLE                 = 0xEA386986E786A54F;
+constexpr uint64_t SET_PED_INTO_VEHICLE           = 0xF75B0D629E1C063D;
+constexpr uint64_t SET_VEHICLE_ON_GROUND_PROPERLY = 0x49733E92263139D1;
+constexpr uint64_t REQUEST_ANIM_DICT              = 0xD3BD40951411A1FA;
+constexpr uint64_t HAS_ANIM_DICT_LOADED           = 0xD3BD40951411A1FA;
+constexpr uint64_t TASK_PLAY_ANIM                 = 0xEA47FE3719165B94;
+constexpr uint64_t DRAW_RECT                      = 0x3A618A217E5154F0;
+constexpr uint64_t SET_TEXT_FONT                  = 0x66E0276CC5F6B9DA;
+constexpr uint64_t SET_TEXT_SCALE                 = 0x07C837F9A01C34C9;
+constexpr uint64_t SET_TEXT_COLOUR                = 0xBE6B23FFA53FB442;
+constexpr uint64_t SET_TEXT_CENTRE                = 0xC02F4DBFB51D988B;
+constexpr uint64_t _SET_TEXT_ENTRY                = 0x25FBB336DF1804CB;
+constexpr uint64_t _DRAW_TEXT                     = 0xCD015E5BB0D96A57;
+constexpr uint64_t ADD_TEXT_COMPONENT_STRING      = 0x6C188BE134E074AA;
+}
+''')
+
+(SRC / "input.hpp").write_text(r'''#pragma once
+#include <orbis/Pad.h>
+#include <cstdint>
+#include <cstring>
+enum : uint32_t {
+    BTN_TRIANGLE = 0x1000, BTN_CIRCLE = 0x2000,
+    BTN_CROSS    = 0x4000, BTN_SQUARE = 0x8000,
+    BTN_UP       = 0x0010, BTN_RIGHT  = 0x0020,
+    BTN_DOWN     = 0x0040, BTN_LEFT   = 0x0080,
+};
+class Input {
+public:
+    bool open() { m_handle = scePadOpen(-1, 0, 0, nullptr); return m_handle >= 0; }
+    void close() { if (m_handle >= 0) { scePadClose(m_handle); m_handle = -1; } }
+    void poll() {
+        m_prev = m_cur;
+        if (m_handle < 0) { m_cur = 0; return; }
+        OrbisPadData d{};
+        if (scePadReadState(m_handle, &d) != 0) { m_cur = 0; return; }
+        uint32_t v = 0;
+        std::memcpy(&v, &d.buttons, 4);
+        m_cur = v;
     }
-}
+    bool pressed(uint32_t mask) { return (m_cur & mask) && !(m_prev & mask); }
+    bool combo(uint32_t a, uint32_t b) { return (m_cur & a) && (m_cur & b); }
+private:
+    int m_handle = -1;
+    uint32_t m_cur = 0, m_prev = 0;
+};
+''')
 
-static void sendNotification(const char* msg) {
+(SRC / "notify.hpp").write_text(r'''#pragma once
+#include <orbis/libkernel.h>
+#include <cstring>
+#include <cstdio>
+inline void dz_toast(const char* title, const char* msg) {
     OrbisNotificationRequest req;
-    memset(&req, 0, sizeof(req));
-    size_t n = strlen(msg);
-    if (n > 1023) n = 1023;
-    memcpy(req.message, msg, n);
+    std::memset(&req, 0, sizeof(req));
+    std::snprintf(req.message, sizeof(req.message), "%s\n%s", title, msg);
+    req.messageLength = (int32_t)std::strlen(req.message);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
+''')
 
-static long file_size(const char* path) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fclose(f);
-    return sz;
-}
-
-static void self_heal() {
-    mkdir("/data", 0777);
-    mkdir(PHOTOS_DIR, 0777);
-
-    long isz = file_size(ICON_FILE);
-    if (isz <= 0 || (size_t)isz != sce_sys_icon0_png_len) {
-        FILE* out = fopen(ICON_FILE, "wb");
-        if (out) {
-            fwrite(sce_sys_icon0_png, 1, sce_sys_icon0_png_len, out);
-            fclose(out);
-            logf("heal: icon0.png restored (%zu bytes)", sce_sys_icon0_png_len);
-        }
-    }
-
-    DIR* d = opendir(PHOTOS_DIR);
-    if (!d) {
-        mkdir(PHOTOS_DIR, 0777);
-        logf("heal: photos dir recreated");
-    } else {
-        closedir(d);
-    }
-}
-
-static void set_mode(const char* m) {
-    if (!m) return;
-    if (strcmp(m, "recv") == 0 || strcmp(m, "send") == 0 || strcmp(m, "idle") == 0) {
-        if (g_mode != m) {
-            g_mode = m;
-            logf("mode->%s", m);
-        }
-    }
-}
-
-static std::string dz_name(const std::string& orig) {
-    std::string base = orig;
-    size_t slash = base.find_last_of('/');
-    if (slash != std::string::npos) base = base.substr(slash + 1);
-    if (base.rfind(DZ_PREFIX, 0) == 0) return base;
-    return std::string(DZ_PREFIX) + base;
-}
-
-static const char UI[] = R"UI(<!doctype html>
-<html lang="ar" dir="rtl"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>دارك زون — جسر الصور</title>
-<style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%);color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
-html[lang="en"] body{direction:ltr}
-[data-lang="ar"] .en{display:none}
-[data-lang="en"] .ar{display:none}
-.lang-btn{position:fixed;top:12px;left:12px;background:#150c2e;border:1px solid #2a1f3d;color:#d4a8ff;padding:8px 14px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;z-index:100}
-html[lang="en"] .lang-btn{left:auto;right:12px}
-.header{text-align:center;margin-bottom:20px}
-.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de}
-h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5px}
-.subtitle{color:#8a7aa8;font-size:13px;margin:0}
-.modes{display:flex;gap:8px;margin-bottom:14px}
-.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:#150c2e;color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px}
-.modes button .en{font-size:11px;opacity:.7;font-weight:500}
-.modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5);transform:translateY(-1px)}
-#status{padding:14px 16px;border-radius:14px;background:#150c2e;border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s}
-.recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
-.send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
-.upload,.browse{display:none}
-.recv .browse{display:block}
-.send .upload{display:block}
-.upload input{display:none}
-.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700;transition:all .2s}
-.upload label:active{background:rgba(175,82,222,.25);transform:scale(.98)}
-.upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}
-.grid .item{background:#150c2e;border:1px solid #2a1f3d;border-radius:12px;overflow:hidden}
-.grid img{width:100%;height:120px;object-fit:cover;display:block}
-.grid .name{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8;direction:ltr;text-align:left}
-.grid .btns{display:flex;gap:4px;padding:0 6px 8px}
-.grid .btn{flex:1;text-align:center;text-decoration:none;font-size:11px;font-weight:700;padding:8px 4px;border-radius:8px;cursor:pointer;border:0}
-.grid .dl{background:#af52de;color:#fff}
-.grid .dl:active{background:#6a1fbd}
-.grid .keep{background:#1f7a4d;color:#fff}
-.grid .keep:active{background:#14532d}
-.empty{grid-column:1/-1;text-align:center;padding:48px 20px;color:#6a5a88;font-size:14px;background:#150c2e;border:1px dashed #2a1f3d;border-radius:14px}
-.qr-section{background:#150c2e;border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center}
-.qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
-.qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
-#qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
-#qrcode img{display:block;width:200px;height:200px}
-.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px;text-align:center}
-.url-text .label{display:block;font-size:10px;color:#8a7aa8;margin-bottom:4px;font-family:system-ui,sans-serif;letter-spacing:0}
-.url-text .link{color:#d4a8ff;font-weight:700;font-size:14px}
-.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
-.footer p{margin:4px 0}
-.brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
-</style>
-<button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
-<div id="root">
-  <div class="header">
-    <img src="/logo" class="logo" alt="Dark Zone">
-    <h1><span class="ar">دارك زون</span><span class="en">Dark Zone</span></h1>
-    <p class="subtitle"><span class="ar">جسر الصور — PS4 Photo Bridge</span><span class="en">Photo Bridge — PS4</span></p>
-  </div>
-  <div class="modes">
-    <button data-mode="recv"><span class="ar">📥 استقبال</span><span class="en">📥 Receive</span></button>
-    <button data-mode="idle"><span class="ar">⏸️ إيقاف</span><span class="en">⏸️ Stop</span></button>
-    <button data-mode="send"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
-  </div>
-  <div id="status"><span class="ar">جارٍ الاتصال بالخادم...</span><span class="en">Connecting...</span></div>
-  <div class="upload">
-    <label for="file">
-      <span class="ar">📸 اضغط هنا لاختيار صور من هاتفك</span>
-      <span class="en">📸 Tap to pick photos from your phone</span>
-    </label>
-    <input id="file" type="file" accept="image/*" multiple>
-  </div>
-  <div class="browse"><div id="grid" class="grid"></div></div>
-  <div class="qr-section">
-    <h3><span class="ar">رمز QR للاتصال السريع</span><span class="en">Quick-connect QR code</span></h3>
-    <div id="qrcode"></div>
-    <div class="url-text" id="urltext">
-      <span class="label"><span class="ar">الرابط</span><span class="en">URL</span></span>
-      <span class="link" id="urllink">—</span>
-    </div>
-  </div>
-  <div class="footer">
-    <div class="brand-footer">DARK ZONE</div>
-    <p>© 2026 Dark Zone</p>
-  </div>
-</div>
-<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-<script>
-const $=s=>document.querySelector(s),root=$('#root'),status=$('#status');
-function applyLang(l){
-  document.documentElement.lang=l;
-  document.documentElement.dir=l==='ar'?'rtl':'ltr';
-  document.body.dataset.lang=l;
-  localStorage.setItem('lang',l);
-  document.querySelector('.lang-btn').textContent=l==='ar'?'🌐 EN':'🌐 ع';
-}
-function toggleLang(){
-  const cur=document.documentElement.lang;
-  applyLang(cur==='ar'?'en':'ar');
-}
-applyLang(localStorage.getItem('lang')||'ar');
-async function setMode(m){await fetch('/mode?m='+m,{method:'POST'});poll()}
-function statusMsg(mode){
-  const lang=document.documentElement.lang;
-  if(lang==='en'){
-    if(mode==='recv')return '📥 Tap a photo to download it to your phone';
-    if(mode==='send')return '📤 Send photos from your phone to PS4';
-    return '⏸️ Idle';
-  }
-  if(mode==='recv')return '📥 اختر صورة للتحميل أو حفظها في دارك';
-  if(mode==='send')return '📤 أرسل صوراً من هاتفك إلى السوني';
-  return '⏸️ التطبيق في وضع الانتظار';
-}
-async function poll(){
-  try{
-    const r=await fetch('/state'),j=await r.json();
-    root.className=j.mode;
-    status.textContent=statusMsg(j.mode);
-    if(j.mode==='recv'){
-      const g=$('#grid');g.innerHTML='';
-      if(!j.files.length){
-        g.innerHTML='<div class="empty">'+(
-          document.documentElement.lang==='en'?'No photos on PS4':'لا توجد صور على السوني')+'</div>';
-      }
-      for(const f of j.files){
-        const enc=encodeURIComponent(f);
-        const short=f.split('/').pop();
-        const item=document.createElement('div');
-        item.className='item';
-        item.innerHTML='<img src="/file?name='+enc+'" loading="lazy"><span class="name">'+short+'</span>';
-        const btns=document.createElement('div');
-        btns.className='btns';
-        const dl=document.createElement('a');
-        dl.className='btn dl';
-        dl.href='/file?name='+enc+'&dl=1';
-        dl.textContent=document.documentElement.lang==='en'?'Download':'تحميل';
-        const kp=document.createElement('button');
-        kp.className='btn keep';
-        kp.textContent=document.documentElement.lang==='en'?'Save':'حفظ في دارك';
-        kp.onclick=async()=>{
-          kp.textContent='...';
-          await fetch('/keep?name='+enc,{method:'POST'});
-          kp.textContent=document.documentElement.lang==='en'?'Saved':'تم';
-        };
-        btns.appendChild(dl);
-        btns.appendChild(kp);
-        item.appendChild(btns);
-        g.appendChild(item);
-      }
-    }
-  }catch(e){
-    status.textContent=document.documentElement.lang==='en'
-      ?'⚠️ Connection lost'
-      :'⚠️ انقطع الاتصال بالخادم';
-  }
-}
-document.querySelectorAll('.modes button').forEach(b=>{
-  b.onclick=()=>setMode(b.dataset.mode);
-});
-$('#file').onchange=async e=>{
-  const files=e.target.files;let done=0;
-  const lang=document.documentElement.lang;
-  for(const f of files){
-    status.textContent=(lang==='en'?`📤 Sending ${done+1}/${files.length}...`:`📤 جارٍ الإرسال ${done+1}/${files.length}...`);
-    const r=await fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});
-    if(r.ok)done++;
-  }
-  status.textContent=(lang==='en'?`✅ Sent ${done} photos`:`✅ تم إرسال ${done} صورة إلى السوني`);
-  e.target.value='';
+(SRC / "scanner.hpp").write_text(r'''#pragma once
+#include <string>
+#include <vector>
+struct Entry {
+    std::string name, model, category;
+    float x = 0, y = 0, z = 0, h = 0;
+    bool has_coords = false;
 };
-$('#urllink').textContent = location.origin;
-if(window.qrcode){
-  try{
-    var qr=qrcode(0,'M');
-    qr.addData(location.origin);
-    qr.make();
-    $('#qrcode').innerHTML=qr.createImgTag(4,8);
-  }catch(e){$('#qrcode').innerHTML='<p>QR error</p>'}
-}else{
-  $('#qrcode').innerHTML='<p>QR lib not loaded</p>';
-}
-poll();setInterval(poll,1000);
-</script></html>)UI";
+class Scanner {
+public:
+    std::vector<Entry> vehicles, maps, peds, anims;
+    bool loaded = false;
+    int  total() const { return (int)(vehicles.size() + maps.size() + peds.size() + anims.size()); }
+    bool scanAll(const std::string& root);
+private:
+    void scanDir(const std::string& dir, std::vector<Entry>& out, bool want_coords);
+    static std::vector<std::string> listSubdirs(const std::string& dir);
+    static bool readManifest(const std::string& dir, Entry& e, bool want_coords);
+    static std::string trim(const std::string& s);
+    static std::string lower(std::string s);
+    std::string signature();
+    std::string m_sig;
+};
+''')
 
-static void send_all(int fd, const void* b, size_t n) {
-    auto* p = (const char*)b;
-    while (n) { ssize_t s = send(fd, p, n, 0); if (s <= 0) return; p += s; n -= (size_t)s; }
-}
-static void respond(int fd, int code, const char* ct, const void* b, size_t n,
-                    const char* extra_hdr = nullptr) {
-    const char* rs = code==200?"OK":code==404?"Not Found":"Error";
-    char h[768]; int k = snprintf(h,sizeof(h),
-        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "Connection: close\r\nAccess-Control-Allow-Origin: *\r\n%s\r\n",
-        code, rs, ct, n, extra_hdr ? extra_hdr : "");
-    send_all(fd,h,(size_t)k); if (n) send_all(fd,b,n);
-}
-static bool read_line(int fd, std::string& s) {
-    s.clear(); char c;
-    while (recv(fd,&c,1,0)==1) {
-        if (c=='\n') { if (!s.empty()&&s.back()=='\r') s.pop_back(); return true; }
-        s+=c; if (s.size()>4096) return false;
-    } return false;
-}
-static std::string urldec(const std::string& s) {
-    std::string r;
-    for (size_t i=0;i<s.size();++i) {
-        if (s[i]=='%'&&i+2<s.size()) { char h[3]={s[i+1],s[i+2],0}; r+=(char)strtol(h,0,16); i+=2; }
-        else if (s[i]=='+') r+=' '; else r+=s[i];
-    } return r;
-}
-static std::string qget(const std::string& q, const std::string& k) {
-    size_t p=0;
-    while (p<=q.size()) {
-        size_t e=q.find('&',p); if (e==std::string::npos) e=q.size();
-        auto kv=q.substr(p,e-p); auto eq=kv.find('=');
-        if (eq!=std::string::npos && kv.substr(0,eq)==k) return kv.substr(eq+1);
-        p=e+1;
-    } return "";
-}
-static std::string safe_name(const std::string& n) {
-    std::string r;
-    for (char c : n) if (c!='/'&&c!='\\'&&(unsigned char)c>=32) r+=c;
-    return r.empty()?"file":r;
-}
+(SRC / "scanner.cpp").write_text(r'''#include "scanner.hpp"
+#include <filesystem>
+#include <fstream>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <sstream>
+namespace fs = std::filesystem;
 
-static void scan_dir(const std::string& dir, std::vector<std::string>& out, int depth) {
-    if (depth > 6) return;
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    dirent* e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        std::string name = e->d_name;
-        std::string full = dir + "/" + name;
-        struct stat st;
-        if (stat(full.c_str(), &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            scan_dir(full, out, depth + 1);
-        } else {
-            std::string lower = name;
-            for (auto& ch : lower) ch = (char)tolower((unsigned char)ch);
-            if (lower.size() >= 4 &&
-                (lower.substr(lower.size()-4) == ".jpg" ||
-                 lower.substr(lower.size()-4) == ".png")) {
-                out.push_back(full);
-            }
-        }
-    }
-    closedir(d);
+std::string Scanner::trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char)s[a])) ++a;
+    while (b > a && std::isspace((unsigned char)s[b-1])) --b;
+    return s.substr(a, b - a);
 }
-
-static std::vector<std::string> list_photos() {
+std::string Scanner::lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c){ return (char)std::tolower(c); });
+    return s;
+}
+std::vector<std::string> Scanner::listSubdirs(const std::string& dir) {
     std::vector<std::string> out;
-    scan_dir(SYS_PHOTO_DIR, out, 0);
-    scan_dir(PHOTOS_DIR, out, 0);
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return out;
+    for (auto& d : fs::directory_iterator(dir, ec))
+        if (d.is_directory()) out.push_back(d.path().string());
     std::sort(out.begin(), out.end());
     return out;
 }
-
-static std::string resolve_photo(const std::string& name) {
-    if (name.find('/') != std::string::npos) return name;
-    auto fs = list_photos();
-    for (auto& f : fs) {
-        if (f.size() >= name.size() &&
-            f.substr(f.size()-name.size()) == name) return f;
+bool Scanner::readManifest(const std::string& dir, Entry& e, bool want_coords) {
+    fs::path mp = fs::path(dir) / "mod.txt";
+    std::ifstream f(mp);
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = lower(trim(line.substr(0, eq)));
+        std::string v = trim(line.substr(eq + 1));
+        if      (k == "name")     e.name     = v;
+        else if (k == "model")    e.model    = v;
+        else if (k == "category") e.category = lower(v);
+        else if (k == "dict")     e.model    = v;
+        else if (k == "clip")     e.category = v;
+        else if (want_coords) {
+            if      (k == "x") { e.x = strtof(v.c_str(), nullptr); e.has_coords = true; }
+            else if (k == "y") { e.y = strtof(v.c_str(), nullptr); }
+            else if (k == "z") { e.z = strtof(v.c_str(), nullptr); }
+            else if (k == "h") { e.h = strtof(v.c_str(), nullptr); }
+        }
     }
-    return std::string(PHOTOS_DIR) + "/" + name;
+    return !e.name.empty();
 }
-
-static void serve_file_bytes(int fd, const char* path, const char* ctype,
-                             const std::string& downloadName) {
-    FILE* f = fopen(path,"rb");
-    if (!f) { respond(fd,404,"text/plain","not found",9); return; }
-    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
-    char h[512]; int k=snprintf(h,sizeof(h),
-        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
-        "Content-Length: %ld\r\nConnection: close\r\nCache-Control: public, max-age=3600\r\n"
-        "Content-Disposition: attachment; filename=\"%s\"\r\n\r\n",
-        ctype, sz, downloadName.c_str());
-    send_all(fd,h,(size_t)k);
-    char buf[16384]; size_t rd;
-    while ((rd=fread(buf,1,sizeof(buf),f))>0) send_all(fd,buf,rd);
-    fclose(f);
+void Scanner::scanDir(const std::string& dir, std::vector<Entry>& out, bool want_coords) {
+    for (auto& sub : listSubdirs(dir)) {
+        Entry e;
+        if (!readManifest(sub, e, want_coords)) {
+            e.name = fs::path(sub).filename().string();
+            e.model = e.name;
+        }
+        if (e.model.empty() && !want_coords) e.model = e.name;
+        out.push_back(std::move(e));
+    }
 }
+std::string Scanner::signature() {
+    std::ostringstream ss;
+    ss << vehicles.size() << "," << maps.size() << "," << peds.size() << "," << anims.size();
+    for (auto& v : vehicles) ss << "|" << v.name << ":" << v.model;
+    for (auto& m : maps)     ss << "|" << m.name << ":" << m.x << "," << m.y;
+    for (auto& p : peds)     ss << "|" << p.name << ":" << p.model;
+    for (auto& a : anims)    ss << "|" << a.name << ":" << a.model;
+    return ss.str();
+}
+bool Scanner::scanAll(const std::string& root) {
+    vehicles.clear(); maps.clear(); peds.clear(); anims.clear();
+    scanDir(root + "/vehicles", vehicles, false);
+    scanDir(root + "/maps",     maps,     true);
+    scanDir(root + "/peds",     peds,     false);
+    scanDir(root + "/anims",    anims,    false);
+    loaded = true;
+    std::string sig = signature();
+    bool changed = (sig != m_sig);
+    m_sig = sig;
+    return changed;
+}
+''')
 
-static bool copy_file(const std::string& src, const std::string& dst) {
-    FILE* in = fopen(src.c_str(), "rb");
-    if (!in) return false;
-    FILE* out = fopen(dst.c_str(), "wb");
-    if (!out) { fclose(in); return false; }
-    char buf[16384]; size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, r, out);
-    fclose(in); fclose(out);
+(SRC / "settings.hpp").write_text(r'''#pragma once
+#include <string>
+class Settings {
+public:
+    std::string root;
+    int font_id = 4;
+    int cursorRoot = 0;
+    int cursorVehicles = 0;
+    int cursorMaps = 0;
+    int cursorPeds = 0;
+    int cursorAnims = 0;
+    void load();
+    void save();
+};
+''')
+
+(SRC / "settings.cpp").write_text(r'''#include "settings.hpp"
+#include <fstream>
+#include <filesystem>
+#include <cstdlib>
+#include <cctype>
+#include <algorithm>
+static std::string tr(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char)s[a])) ++a;
+    while (b > a && std::isspace((unsigned char)s[b-1])) --b;
+    return s.substr(a, b - a);
+}
+void Settings::load() {
+    std::ifstream f(root + "/settings/config.txt");
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        line = tr(line);
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = tr(line.substr(0, eq));
+        std::string v = tr(line.substr(eq + 1));
+        if      (k == "font")           font_id        = atoi(v.c_str());
+        else if (k == "cursorRoot")     cursorRoot     = atoi(v.c_str());
+        else if (k == "cursorVehicles") cursorVehicles = atoi(v.c_str());
+        else if (k == "cursorMaps")     cursorMaps     = atoi(v.c_str());
+        else if (k == "cursorPeds")     cursorPeds     = atoi(v.c_str());
+        else if (k == "cursorAnims")    cursorAnims    = atoi(v.c_str());
+    }
+}
+void Settings::save() {
+    std::error_code ec;
+    std::filesystem::create_directories(root + "/settings", ec);
+    std::ofstream f(root + "/settings/config.txt");
+    if (!f) return;
+    f << "font=" << font_id << "\n";
+    f << "cursorRoot=" << cursorRoot << "\n";
+    f << "cursorVehicles=" << cursorVehicles << "\n";
+    f << "cursorMaps=" << cursorMaps << "\n";
+    f << "cursorPeds=" << cursorPeds << "\n";
+    f << "cursorAnims=" << cursorAnims << "\n";
+}
+''')
+
+(SRC / "systems.hpp").write_text(r'''#pragma once
+#include <string>
+#include <cstdint>
+namespace Sys {
+void     teleport(float x, float y, float z, float h = 0.f);
+uint64_t spawnVehicle(const std::string& model);
+uint64_t spawnPed(const std::string& model);
+bool     playAnim(const std::string& dict, const std::string& clip, int dur = -1);
+void     clearSpawned();
+}
+''')
+
+(SRC / "systems.cpp").write_text(r'''#include "systems.hpp"
+#include "natives.hpp"
+#include "gta_native.hpp"
+#include <cstring>
+#include <vector>
+namespace {
+std::vector<uint64_t> g_spawned;
+inline uint64_t f2u(float f) { uint64_t u; std::memcpy(&u, &f, sizeof(u)); return u; }
+uint64_t playerPed() { nativeInit(NAT::PLAYER_PED_ID); return nativeCall(); }
+}
+namespace Sys {
+void teleport(float x, float y, float z, float h) {
+    uint64_t ped = playerPed();
+    nativeInit(NAT::SET_ENTITY_COORDS);
+    nativePush64(ped); nativePush64(f2u(x)); nativePush64(f2u(y)); nativePush64(f2u(z));
+    nativePush64(1); nativeCall();
+    nativeInit(NAT::SET_ENTITY_HEADING); nativePush64(ped); nativePush64(f2u(h)); nativeCall();
+}
+uint64_t spawnVehicle(const std::string& model) {
+    uint32_t hash = joaat(model.c_str());
+    nativeInit(NAT::REQUEST_MODEL); nativePush64(hash); nativeCall();
+    nativeInit(NAT::HAS_MODEL_LOADED); nativePush64(hash); if (!nativeCall()) return 0;
+    uint64_t ped = playerPed();
+    nativeInit(NAT::CREATE_VEHICLE);
+    nativePush64(hash);
+    nativePush64(f2u(0.f)); nativePush64(f2u(0.f)); nativePush64(f2u(0.f));
+    nativePush64(f2u(0.f)); nativePush64(1); nativePush64(0); nativePush64(0);
+    uint64_t veh = nativeCall();
+    if (veh) {
+        g_spawned.push_back(veh);
+        nativeInit(NAT::SET_VEHICLE_ON_GROUND_PROPERLY); nativePush64(veh); nativeCall();
+        nativeInit(NAT::SET_PED_INTO_VEHICLE);
+        nativePush64(ped); nativePush64(veh); nativePush64(uint64_t(-1)); nativeCall();
+    }
+    nativeInit(NAT::SET_MODEL_AS_NO_LONGER_NEEDED); nativePush64(hash); nativeCall();
+    return veh;
+}
+uint64_t spawnPed(const std::string& model) {
+    uint32_t hash = joaat(model.c_str());
+    nativeInit(NAT::REQUEST_MODEL); nativePush64(hash); nativeCall();
+    nativeInit(NAT::HAS_MODEL_LOADED); nativePush64(hash); if (!nativeCall()) return 0;
+    nativeInit(NAT::CREATE_PED);
+    nativePush64(4); nativePush64(hash);
+    nativePush64(f2u(1.f)); nativePush64(f2u(0.f)); nativePush64(f2u(0.f));
+    nativePush64(0); nativePush64(0); nativePush64(1);
+    uint64_t ped = nativeCall();
+    if (ped) g_spawned.push_back(ped);
+    nativeInit(NAT::SET_MODEL_AS_NO_LONGER_NEEDED); nativePush64(hash); nativeCall();
+    return ped;
+}
+bool playAnim(const std::string& dict, const std::string& clip, int dur) {
+    uint64_t ped = playerPed();
+    nativeInit(NAT::REQUEST_ANIM_DICT);    nativePush64(uint64_t(dict.c_str())); nativeCall();
+    nativeInit(NAT::HAS_ANIM_DICT_LOADED); nativePush64(uint64_t(dict.c_str()));
+    if (!nativeCall()) return false;
+    nativeInit(NAT::TASK_PLAY_ANIM);
+    nativePush64(ped); nativePush64(uint64_t(dict.c_str())); nativePush64(uint64_t(clip.c_str()));
+    nativePush64(f2u(8.f)); nativePush64(f2u(-8.f)); nativePush64(f2u(-1.f));
+    nativePush64(0); nativePush64(0); nativePush64(0); nativePush64(dur);
+    nativeCall();
     return true;
 }
-
-static void handle(int fd) {
-    std::string ln;
-    if (!read_line(fd, ln)) { close(fd); return; }
-    auto s1 = ln.find(' '); if (s1==std::string::npos) { close(fd); return; }
-    auto s2 = ln.find(' ', s1+1); if (s2==std::string::npos) { close(fd); return; }
-    std::string method = ln.substr(0, s1);
-    std::string target = ln.substr(s1+1, s2-s1-1);
-    std::string query;
-    auto q = target.find('?');
-    if (q != std::string::npos) { query = target.substr(q+1); target = target.substr(0,q); }
-    size_t clen = 0;
-    while (read_line(fd, ln) && !ln.empty())
-        if (ln.rfind("Content-Length:",0)==0) clen = strtoull(ln.c_str()+15,0,10);
-
-    if (method=="GET" && target=="/") {
-        respond(fd,200,"text/html; charset=utf-8",UI,sizeof(UI)-1);
+void clearSpawned() {
+    for (auto h : g_spawned) {
+        nativeInit(NAT::DELETE_VEHICLE); nativePush64(h); nativePush64(1); nativeCall();
     }
-    else if (method=="GET" && target=="/state") {
-        auto fs = list_photos();
-        std::string j = "{\"mode\":\""+g_mode+"\",\"files\":[";
-        for (size_t i=0;i<fs.size();++i) {
-            if(i) j+=",";
-            j += "\"" + fs[i] + "\"";
-        }
-        j += "]}";
-        respond(fd,200,"application/json",j.c_str(),j.size());
-    }
-    else if (method=="GET" && target=="/logo") {
-        serve_file_bytes(fd, ICON_FILE, "image/png", "DARK00004_icon.png");
-    }
-    else if (method=="GET" && target=="/file") {
-        std::string name = urldec(qget(query,"name"));
-        std::string p = resolve_photo(name);
-        std::string base = p;
-        size_t sl = base.find_last_of('/');
-        if (sl != std::string::npos) base = base.substr(sl + 1);
-        std::string dl = dz_name(base);
-        serve_file_bytes(fd, p.c_str(), "application/octet-stream", dl);
-    }
-    else if (method=="POST" && target=="/keep") {
-        std::string name = urldec(qget(query,"name"));
-        std::string src = resolve_photo(name);
-        std::string base = src;
-        size_t sl = base.find_last_of('/');
-        if (sl != std::string::npos) base = base.substr(sl + 1);
-        std::string dst = std::string(PHOTOS_DIR) + "/" + dz_name(base);
-        bool ok = copy_file(src, dst);
-        logf("keep: %s -> %s (%s)", src.c_str(), dst.c_str(), ok ? "ok" : "fail");
-        std::string j = std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
-        respond(fd,200,"application/json",j.c_str(),j.size());
-    }
-    else if (method=="POST" && target=="/upload") {
-        std::string n = safe_name(urldec(qget(query,"name")));
-        std::string dst = std::string(PHOTOS_DIR) + "/" + dz_name(n);
-        FILE* f = fopen(dst.c_str(),"wb");
-        if (!f) { respond(fd,500,"text/plain","cannot open",11); close(fd); return; }
-        size_t rem = clen; char buf[16384];
-        while (rem>0) {
-            size_t w = rem<sizeof(buf)?rem:sizeof(buf);
-            ssize_t r = recv(fd,buf,w,0); if (r<=0) break;
-            fwrite(buf,1,(size_t)r,f); rem -= (size_t)r;
-        }
-        fclose(f);
-        char m[256]; int k=snprintf(m,sizeof(m),
-            "{\"ok\":true,\"name\":\"%s\",\"size\":%zu}", dst.c_str(), clen);
-        respond(fd,200,"application/json",m,(size_t)k);
-        logf("upload: %s (%zu)", dst.c_str(), clen);
-    }
-    else if (method=="POST" && target=="/mode") {
-        auto m = qget(query,"m");
-        set_mode(m.c_str());
-        char junk[256]; size_t rem=clen;
-        while (rem>0) { size_t w=rem<sizeof(junk)?rem:sizeof(junk);
-            ssize_t s=recv(fd,junk,w,0); if (s<=0) break; rem-=(size_t)s; }
-        std::string j = "{\"mode\":\""+g_mode+"\"}";
-        respond(fd,200,"application/json",j.c_str(),j.size());
-    }
-    else {
-        respond(fd,404,"text/plain","not found",9);
-    }
-    close(fd);
+    g_spawned.clear();
 }
-
-static bool start_server() {
-    g_srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_srv < 0) { logf("socket failed"); return false; }
-    int opt = 1;
-    setsockopt(g_srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(HTTP_PORT);
-    a.sin_addr.s_addr = INADDR_ANY;
-    if (bind(g_srv,(sockaddr*)&a,sizeof(a))<0) { logf("bind failed"); return false; }
-    listen(g_srv, 8);
-    logf("listening :%d", HTTP_PORT);
-    return true;
 }
+''')
 
-static std::string detect_ip() {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s >= 0) {
-        sockaddr_in target{};
-        target.sin_family = AF_INET;
-        target.sin_port = htons(53);
-        target.sin_addr.s_addr = 0x08080808;
-        if (connect(s, (sockaddr*)&target, sizeof(target)) == 0) {
-            sockaddr_in local{};
-            socklen_t len = sizeof(local);
-            if (getsockname(s, (sockaddr*)&local, &len) == 0) {
-                unsigned char* b = (unsigned char*)&local.sin_addr.s_addr;
-                char ipbuf[32];
-                snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-                close(s);
-                return std::string(ipbuf);
+(SRC / "ui.hpp").write_text(r'''#pragma once
+#include <string>
+#include <vector>
+extern int g_font_id;
+struct Item { std::string label, hint; bool enabled = true; };
+class UI {
+public:
+    bool open = false;
+    int cursor = 0;
+    std::string title = "DARK ZONE";
+    std::string subtitle = "Mod Menu";
+    std::string count = "";
+    std::vector<Item> items;
+    void setItems(std::vector<Item> v) { items = std::move(v); cursor = 0; }
+    void draw();
+};
+void drawRect(float x,float y,float w,float h,unsigned char r,unsigned char g,unsigned char b,unsigned char a);
+void drawText(const std::string& t,float x,float y,float s,unsigned char r,unsigned char g,unsigned char b,bool center=false);
+''')
+
+(SRC / "ui.cpp").write_text(r'''#include "ui.hpp"
+#include "natives.hpp"
+#include "gta_native.hpp"
+#include <cstring>
+#include <algorithm>
+int g_font_id = 4;
+static inline uint64_t f2u(float f){ uint64_t u; std::memcpy(&u,&f,sizeof(u)); return u; }
+static inline uint64_t rgba(unsigned char r,unsigned char g,unsigned char b,unsigned char a){
+    return (uint64_t(r)<<24)|(uint64_t(g)<<16)|(uint64_t(b)<<8)|a;
+}
+void drawRect(float x,float y,float w,float h,unsigned char r,unsigned char g,unsigned char b,unsigned char a){
+    nativeInit(NAT::DRAW_RECT);
+    nativePush64(f2u(x+w*0.5f)); nativePush64(f2u(y+h*0.5f));
+    nativePush64(f2u(w)); nativePush64(f2u(h)); nativePush64(rgba(r,g,b,a)); nativeCall();
+}
+void drawText(const std::string& t,float x,float y,float s,unsigned char r,unsigned char g,unsigned char b,bool center){
+    nativeInit(NAT::SET_TEXT_FONT);    nativePush64(g_font_id); nativeCall();
+    nativeInit(NAT::SET_TEXT_SCALE);   nativePush64(0); nativePush64(f2u(s)); nativeCall();
+    nativeInit(NAT::SET_TEXT_COLOUR);  nativePush64(r); nativePush64(g); nativePush64(b); nativePush64(255); nativeCall();
+    nativeInit(NAT::SET_TEXT_CENTRE);  nativePush64(center?1:0); nativeCall();
+    nativeInit(NAT::_SET_TEXT_ENTRY);  nativePush64(uint64_t("STRING")); nativeCall();
+    nativeInit(NAT::ADD_TEXT_COMPONENT_STRING); nativePush64(uint64_t(t.c_str())); nativeCall();
+    nativeInit(NAT::_DRAW_TEXT); nativePush64(f2u(x)); nativePush64(f2u(y)); nativeCall();
+}
+void UI::draw(){
+    if(!open) return;
+    const float X=560, Y=90, W=800, HDR=76, BAR=32, ROW=48, GAP=4;
+    const int MAXV=12;
+    drawRect(0,0,1920,1080,0,0,0,130);
+    drawRect(X,Y,W,HDR,8,10,14,245);
+    drawRect(X,Y+HDR-3,W,3,30,144,255,255);
+    drawText(title, X+W*0.5f, Y+8, 0.95f, 30,144,255, true);
+    drawText(subtitle, X+W*0.5f, Y+46, 0.42f, 170,170,170, true);
+    float barY = Y + HDR + 4;
+    drawRect(X, barY, W, BAR, 6,8,12,240);
+    drawText("Mod Menu", X+22, barY+4, 0.42f, 255,255,255, false);
+    if(!count.empty()) drawText(count, X+W-22, barY+4, 0.42f, 200,200,200, false);
+    int start = std::max(0, cursor - MAXV + 1);
+    int end   = std::min((int)items.size(), start + MAXV);
+    float cy  = barY + BAR + 8;
+    for(int i=start;i<end;i++){
+        bool act = (i==cursor); bool en = items[i].enabled;
+        drawRect(X,cy,W,ROW, act?30:14, act?144:14, act?255:22, 220);
+        drawRect(X,cy,4,ROW, 30,144,255, act?255:(en?70:30));
+        unsigned char v = en?255:130;
+        drawText(items[i].label, X+22, cy+10, 0.62f, act?255:v, act?255:v, act?255:v, false);
+        if(!items[i].hint.empty())
+            drawText(items[i].hint, X+W-22, cy+12, 0.42f, 140,140,140, false);
+        if(en) drawText(">", X+W-40, cy+12, 0.62f, act?255:150, act?255:150, act?255:150, false);
+        cy += ROW + GAP;
+    }
+    float footY = cy + 6;
+    drawRect(X, footY, W, 28, 6,8,12,240);
+    drawText("DARK ZONE", X+W*0.5f, footY+4, 0.42f, 30,144,255, true);
+}
+''')
+
+(SRC / "main.cpp").write_text(r'''#include "notify.hpp"
+#include "input.hpp"
+#include "ui.hpp"
+#include "scanner.hpp"
+#include "settings.hpp"
+#include "systems.hpp"
+#include "gta_native.hpp"
+#include <orbis/libkernel.h>
+#include <atomic>
+#include <string>
+#include <vector>
+
+static UI g_ui;
+static Scanner g_scan;
+static Settings g_set;
+static Input g_pad;
+static std::atomic<bool> g_running{false};
+static std::string g_root = "/data/DARKZONE";
+
+enum class Screen { Root, Vehicles, Maps, Peds, Anims };
+static Screen g_screen = Screen::Root;
+
+static void buildRoot() {
+    std::vector<Item> v;
+    v.push_back({ "VEHICLES",   std::to_string(g_scan.vehicles.size()) + " mods", !g_scan.vehicles.empty() });
+    v.push_back({ "MAPS",       std::to_string(g_scan.maps.size())     + " spots", !g_scan.maps.empty() });
+    v.push_back({ "PEDS",       std::to_string(g_scan.peds.size())     + " mods", !g_scan.peds.empty() });
+    v.push_back({ "ANIMATIONS", std::to_string(g_scan.anims.size())    + " anims", !g_scan.anims.empty() });
+    v.push_back({ "RELOAD",     "rescan folder now", true });
+    g_ui.setItems(std::move(v));
+    g_ui.cursor = std::min(g_set.cursorRoot, (int)g_ui.items.size() - 1);
+    if (g_ui.cursor < 0) g_ui.cursor = 0;
+    g_ui.subtitle = "DARK ZONE";
+    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_screen = Screen::Root;
+}
+static void buildVehicles() {
+    std::vector<Item> v;
+    for (auto& e : g_scan.vehicles) v.push_back({ e.name, e.model, true });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/vehicles/", false });
+    g_ui.setItems(std::move(v));
+    g_ui.cursor = std::min(g_set.cursorVehicles, (int)g_ui.items.size() - 1);
+    if (g_ui.cursor < 0) g_ui.cursor = 0;
+    g_ui.subtitle = "VEHICLES";
+    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_screen = Screen::Vehicles;
+}
+static void buildMaps() {
+    std::vector<Item> v;
+    for (auto& e : g_scan.maps) v.push_back({ e.name, e.has_coords ? "teleport" : "no coords", e.has_coords });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/maps/", false });
+    g_ui.setItems(std::move(v));
+    g_ui.cursor = std::min(g_set.cursorMaps, (int)g_ui.items.size() - 1);
+    if (g_ui.cursor < 0) g_ui.cursor = 0;
+    g_ui.subtitle = "MAPS";
+    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_screen = Screen::Maps;
+}
+static void buildPeds() {
+    std::vector<Item> v;
+    for (auto& e : g_scan.peds) v.push_back({ e.name, e.model, true });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/peds/", false });
+    g_ui.setItems(std::move(v));
+    g_ui.cursor = std::min(g_set.cursorPeds, (int)g_ui.items.size() - 1);
+    if (g_ui.cursor < 0) g_ui.cursor = 0;
+    g_ui.subtitle = "PEDS";
+    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_screen = Screen::Peds;
+}
+static void buildAnims() {
+    std::vector<Item> v;
+    for (auto& e : g_scan.anims) v.push_back({ e.name, "play", true });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/anims/", false });
+    g_ui.setItems(std::move(v));
+    g_ui.cursor = std::min(g_set.cursorAnims, (int)g_ui.items.size() - 1);
+    if (g_ui.cursor < 0) g_ui.cursor = 0;
+    g_ui.subtitle = "ANIMATIONS";
+    g_ui.count = "1 / " + std::to_string(g_ui.items.size());
+    g_screen = Screen::Anims;
+}
+static void rememberCursor() {
+    switch (g_screen) {
+        case Screen::Root:     g_set.cursorRoot     = g_ui.cursor; break;
+        case Screen::Vehicles: g_set.cursorVehicles = g_ui.cursor; break;
+        case Screen::Maps:     g_set.cursorMaps     = g_ui.cursor; break;
+        case Screen::Peds:     g_set.cursorPeds     = g_ui.cursor; break;
+        case Screen::Anims:    g_set.cursorAnims    = g_ui.cursor; break;
+    }
+}
+static void doRescan(bool announce) {
+    g_scan.scanAll(g_root);
+    if (announce) {
+        std::string m = std::to_string(g_scan.vehicles.size()) + " vehicles, "
+                      + std::to_string(g_scan.maps.size())     + " maps, "
+                      + std::to_string(g_scan.peds.size())     + " peds, "
+                      + std::to_string(g_scan.anims.size())    + " anims";
+        dz_toast("DARK ZONE", m.c_str());
+    }
+    if (g_ui.open && g_screen == Screen::Root) buildRoot();
+}
+static void tick() {
+    g_ui.draw();
+    if (!g_ui.open) return;
+    if (g_pad.pressed(BTN_UP)   && g_ui.cursor > 0) { --g_ui.cursor; rememberCursor(); }
+    if (g_pad.pressed(BTN_DOWN) && g_ui.cursor + 1 < (int)g_ui.items.size()) { ++g_ui.cursor; rememberCursor(); }
+    if (g_pad.pressed(BTN_CROSS)) {
+        auto sel = g_ui.items[g_ui.cursor];
+        if (!sel.enabled) return;
+        switch (g_screen) {
+            case Screen::Root: {
+                if      (g_ui.cursor == 0) buildVehicles();
+                else if (g_ui.cursor == 1) buildMaps();
+                else if (g_ui.cursor == 2) buildPeds();
+                else if (g_ui.cursor == 3) buildAnims();
+                else if (g_ui.cursor == 4) { doRescan(true); buildRoot(); }
+                break;
+            }
+            case Screen::Vehicles: {
+                for (auto& e : g_scan.vehicles)
+                    if (e.name == sel.label) {
+                        Sys::spawnVehicle(e.model);
+                        dz_toast("DARK ZONE", ("Spawn: " + e.name).c_str());
+                        break;
+                    }
+                break;
+            }
+            case Screen::Maps: {
+                for (auto& e : g_scan.maps)
+                    if (e.name == sel.label && e.has_coords) {
+                        Sys::teleport(e.x, e.y, e.z, e.h);
+                        dz_toast("DARK ZONE", ("TP: " + e.name).c_str());
+                        break;
+                    }
+                break;
+            }
+            case Screen::Peds: {
+                for (auto& e : g_scan.peds)
+                    if (e.name == sel.label) {
+                        Sys::spawnPed(e.model);
+                        dz_toast("DARK ZONE", ("Ped: " + e.name).c_str());
+                        break;
+                    }
+                break;
+            }
+            case Screen::Anims: {
+                for (auto& e : g_scan.anims)
+                    if (e.name == sel.label) {
+                        Sys::playAnim(e.model, e.category);
+                        dz_toast("DARK ZONE", ("Anim: " + e.name).c_str());
+                        break;
+                    }
+                break;
             }
         }
-        close(s);
     }
-    return "192.168.1.100";
+    if (g_pad.pressed(BTN_CIRCLE)) {
+        if (g_screen == Screen::Root) { g_ui.open = false; g_set.save(); }
+        else buildRoot();
+    }
 }
-
-int main() {
-    FILE* bf = fopen(BOOT_LOG, "a");
-    if (bf) { fprintf(bf, "=== v6.08 boot ===\n"); fclose(bf); }
-
-    self_heal();
-    logf("=== Dark Zone Photo Bridge v6.08 start ===");
-
-    if (!start_server()) { logf("server start failed"); return 1; }
-
-    std::string ip = detect_ip();
-    std::string url = "http://" + ip + ":" + std::to_string(HTTP_PORT) + "/";
-    logf("URL: %s", url.c_str());
-
-    snprintf(g_notif, sizeof(g_notif), "Dark Zone: %s", url.c_str());
-
-    sendNotification(g_notif);
-    sendNotification("Dark Zone ready - open the URL from your phone");
-
-    scePadInit();
-    int pad = scePadOpen(0, 0, 0, nullptr);
-    logf("pad=%d", pad);
-
-    bool run = true;
-    int tick = 0;
-    while (run) {
-        fd_set fs; FD_ZERO(&fs); FD_SET(g_srv, &fs);
-        timeval tv{0, 100000};
-        if (select(g_srv+1, &fs, nullptr, nullptr, &tv) > 0 && FD_ISSET(g_srv, &fs)) {
-            sockaddr_in ca; socklen_t cl = sizeof(ca);
-            int c = accept(g_srv, (sockaddr*)&ca, &cl);
-            if (c >= 0) handle(c);
+static void* worker(void*) {
+    bool comboPrev = false;
+    int tickCounter = 0;
+    while (g_running.load()) {
+        g_pad.poll();
+        bool combo = g_pad.combo(BTN_CROSS, BTN_CIRCLE);
+        if (combo && !comboPrev) {
+            g_ui.open = !g_ui.open;
+            if (g_ui.open && g_screen == Screen::Root) buildRoot();
+            if (!g_ui.open) g_set.save();
         }
-        if (++tick % 600 == 0) {
-            rotate_log_if_needed();
-        }
-        if (tick - g_last_notif_tick >= 150) {
-            sendNotification(g_notif);
-            g_last_notif_tick = tick;
-        }
-
-        if (pad >= 0) {
-            OrbisPadData pd{};
-            if (scePadReadState(pad, &pd) == 0) {
-                if (pd.buttons & ORBIS_PAD_BUTTON_CROSS)    { set_mode("recv"); }
-                else if (pd.buttons & ORBIS_PAD_BUTTON_CIRCLE) { set_mode("send"); }
-                else if (pd.buttons & ORBIS_PAD_BUTTON_SQUARE) {
-                    sendNotification(g_notif);
-                    logf("square -> resend notif");
-                }
-                else if (pd.buttons & ORBIS_PAD_BUTTON_TRIANGLE) { run = false; }
-                sceKernelUsleep(150000);
-            }
-        }
+        comboPrev = combo;
+        if (g_ui.open) tick();
+        if (++tickCounter >= 18750) { tickCounter = 0; doRescan(false); }
+        sceKernelUsleep(16000);
     }
-    close(g_srv); if (pad>=0) scePadClose(pad);
-    logf("=== exit ===");
+    return nullptr;
+}
+extern "C" int module_start(size_t args, const void* argp) {
+    (void)args; (void)argp;
+    dz_toast("DARK ZONE", "v1.0 | GTA V 1.53-1.57 | US+EU");
+    g_set.root = g_root;
+    g_set.load();
+    g_font_id = g_set.font_id;
+    doRescan(true);
+    g_pad.open();
+    g_running.store(true);
+    SceUID th = sceKernelCreateThread("dz_main", (void*)worker, 0x1001, 0x10000, 0, nullptr);
+    if (th >= 0) sceKernelStartThread(th, 0, nullptr);
     return 0;
 }
-CPP_EOF
+extern "C" int module_stop(size_t args, const void* argp) {
+    (void)args; (void)argp;
+    g_set.save();
+    g_running.store(false);
+    g_pad.close();
+    Sys::clearSpawned();
+    return 0;
+}
+''')
 
-# ─────────────────────────────────────── Makefile
-RUN cat > Makefile << 'MK_EOF'
-.RECIPEPREFIX = >
-TITLE      := Dark Zone
-VERSION    := 6.08
-TITLE_ID   := DARK00004
-CONTENT_ID := IV0000-DARK00004_00-DARKZONE00000006
+(ROOT / "Makefile").write_text(r'''TARGET           := darkzone
+OO_PS4_TOOLCHAIN := /opt/orbis
+SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp src/gta_native.cpp
+OBJS := $(SRCS:.cpp=.o)
+INCLUDES := -I$(OO_PS4_TOOLCHAIN)/include -I$(OO_PS4_TOOLCHAIN)/include/c++/v1 -Isrc
+CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
+            -fno-exceptions -fno-rtti -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES) \
+            -include $(OO_PS4_TOOLCHAIN)/include/orbis/__compat.h
+LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x --eh-frame-hdr \
+            -L$(OO_PS4_TOOLCHAIN)/lib -lc -lkernel -lc++ -lc++abi \
+            $(OO_PS4_TOOLCHAIN)/lib/crt1.o
+all: $(TARGET).sprx
+%.o: %.cpp
+	clang++ $(CFLAGS) -c $< -o $@
+$(TARGET).elf: $(OBJS)
+	ld.lld $(OBJS) -o $@ $(LDFLAGS)
+$(TARGET).oelf: $(TARGET).elf
+	$(OO_PS4_TOOLCHAIN)/bin/linux/create-fself -in=$< -out=$@ --eboot "$(TARGET).sprx" --paid 0x3800000000000011
+$(TARGET).sprx: $(TARGET).oelf
+	mv $< $@
+clean:
+	rm -f $(OBJS) $(TARGET).elf $(TARGET).oelf $(TARGET).sprx
+''')
+print("OK -> /app/dz")
+PYEOF
 
-LIBS := -lc -lkernel -lScePad -lSceNet -lc++ -lc++abi
-EXTRAFLAGS := -std=c++20
+# ─── build sprx
+RUN cd /app/dz && make -j 2>&1 | tee /tmp/build.log; test -f /app/dz/darkzone.sprx
 
-TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
-PROJDIR   := $(notdir $(CURDIR))
-INTDIR    := $(PROJDIR)/x64/Debug
-
-OBJS := $(INTDIR)/main.o
-
-BIN     := $(TOOLCHAIN)/bin/linux
-PKGTOOL := $(BIN)/PkgTool.Core
-FSELF   := $(BIN)/create-fself
-GP4     := $(BIN)/create-gp4
-LINKX   := $(TOOLCHAIN)/link.x
-CRT1    := $(TOOLCHAIN)/lib/crt1.o
-
-CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(EXTRAFLAGS) \
-          -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
-CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
-            -fno-exceptions -fno-rtti \
-            -include /app/compat.h
-LDFLAGS := -m elf_x86_64 -pie --script $(LINKX) --eh-frame-hdr \
-           -L$(TOOLCHAIN)/lib $(LIBS) $(CRT1)
-
-_unused := $(shell mkdir -p $(INTDIR))
-
-CC := clang
-CCX := clang++
-LD := ld.lld
-
-all: darkzone.pkg
-
-darkzone.pkg: pkg.gp4
->$(PKGTOOL) pkg_build $< .
->mv $(CONTENT_ID).pkg darkzone.pkg
-
-pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx
->$(GP4) -out $@ --content-id=$(CONTENT_ID) --files "$^"
-
-sce_sys/param.sfo: Makefile
->$(PKGTOOL) sfo_new $@
->$(PKGTOOL) sfo_setentry $@ APP_TYPE --type Integer --maxsize 4 --value 1
->$(PKGTOOL) sfo_setentry $@ APP_VER --type Utf8 --maxsize 8 --value '$(VERSION)'
->$(PKGTOOL) sfo_setentry $@ ATTRIBUTE --type Integer --maxsize 4 --value 0
->$(PKGTOOL) sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value 'gd'
->$(PKGTOOL) sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)'
->$(PKGTOOL) sfo_setentry $@ DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
->$(PKGTOOL) sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 0
->$(PKGTOOL) sfo_setentry $@ TITLE --type Utf8 --maxsize 128 --value '$(TITLE)'
->$(PKGTOOL) sfo_setentry $@ TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)'
->$(PKGTOOL) sfo_setentry $@ VERSION --type Utf8 --maxsize 8 --value '$(VERSION)'
-
-eboot.bin: $(OBJS)
->$(LD) $(OBJS) -o $(INTDIR)/$(PROJDIR).elf $(LDFLAGS)
->$(FSELF) -in=$(INTDIR)/$(PROJDIR).elf -out=$(INTDIR)/$(PROJDIR).oelf --eboot "eboot.bin" --paid 0x3800000000000011
-
-$(INTDIR)/main.o: main.cpp icon_data.h
->$(CCX) $(CXXFLAGS) -o $@ $<
-MK_EOF
-
-# ─────────────────────────────────────── icon0.png + icon_data.h
-RUN cat > make_icon.py << 'PY_EOF'
-from PIL import Image, ImageDraw, ImageFont
-img = Image.new('RGB', (512, 512), (15, 8, 35))
-d = ImageDraw.Draw(img)
-for r in range(250, 0, -2):
-    t = 1 - r/250.0
-    col = (int(15 + 100*t), int(8 + 30*t), int(35 + 150*t))
-    d.ellipse([256-r, 256-r, 256+r, 256+r], fill=col)
-d.ellipse([16, 16, 496, 496], outline=(212, 168, 255), width=6)
-try:
-    font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 200)
-except Exception:
-    font = ImageFont.load_default()
-d.text((256, 256), 'DZ', fill=(212, 168, 255), font=font, anchor='mm')
-img.save('sce_sys/icon0.png')
-print('icon0.png generated')
-PY_EOF
-
-RUN mkdir -p sce_sys/about && \
-    python3 make_icon.py && \
-    xxd -i sce_sys/icon0.png > icon_data.h && \
-    head -2 icon_data.h
-
-# ─────────────────────────────────────── mandatory support modules + right.sprx
+# ═════════════════════════════════════════════════════════════
+#   STAGE — DARKZONE folder + plugins.ini + README
+# ═════════════════════════════════════════════════════════════
 RUN set -eux; \
-    mkdir -p sce_module sce_sys/about; \
-    LIBC_SRC=""; FIOS_SRC=""; RIGHT_SRC=""; \
-    for d in "${OO_PS4_TOOLCHAIN}/src/modules" "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_module"; do \
-        if [ -z "$LIBC_SRC" ] && [ -f "$d/libc.prx" ]; then LIBC_SRC="$d/libc.prx"; fi; \
-        if [ -z "$FIOS_SRC" ] && [ -f "$d/libSceFios2.prx" ]; then FIOS_SRC="$d/libSceFios2.prx"; fi; \
+    STAGE=/app/stage/DARKZONE; \
+    mkdir -p $STAGE/vehicles $STAGE/maps $STAGE/peds $STAGE/anims $STAGE/settings; \
+    cp /app/dz/darkzone.sprx $STAGE/; \
+    \
+    for v in "adder:Adder:super" "zentorno:Zentorno:super" "t20:T20:super" \
+             "osiris:Osiris:super" "entityxf:Entity XF:super" "cheetah:Cheetah:super" \
+             "sultan:Sultan:sports" "kuruma:Kuruma:sports" "elegy2:Elegy RH8:sports" \
+             "comet2:Comet:sports" "banshee:Banshee:sports" "infernus:Infernus:super"; do \
+        IFS=: read -r model name cat <<< "$v"; \
+        mkdir -p $STAGE/vehicles/$model; \
+        printf "name=%s\nmodel=%s\ncategory=%s\n" "$name" "$model" "$cat" > $STAGE/vehicles/$model/mod.txt; \
     done; \
-    for d in "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_sys/about" "${OO_PS4_TOOLCHAIN}/sce_sys/about"; do \
-        if [ -z "$RIGHT_SRC" ] && [ -f "$d/right.sprx" ]; then RIGHT_SRC="$d/right.sprx"; fi; \
+    \
+    for m in "airport:Airport:-1034.6:-2733.6:13.9" \
+             "maze_bank:Maze Bank Roof:-75:-818:326" \
+             "chiliad:Mount Chiliad:450:5566:806" \
+             "zancudo:Fort Zancudo:-2359.6:3248.5:32.8" \
+             "sandy:Sandy Shores:1700:3700:35" \
+             "paleto:Paleto Bay:-137:6366:31" \
+             "vespucci:Vespucci Beach:-1370:-1250:4"; do \
+        IFS=: read -r dir name x y z <<< "$m"; \
+        mkdir -p $STAGE/maps/$dir; \
+        printf "name=%s\nx=%s\ny=%s\nz=%s\nh=0\n" "$name" "$x" "$y" "$z" > $STAGE/maps/$dir/mod.txt; \
     done; \
-    fetch() { \
-        out="$1"; shift; \
-        for u in "$@"; do \
-            if wget -q -O "$out" "$u" && [ -s "$out" ]; then return 0; fi; \
-        done; \
-        rm -f "$out"; return 1; \
-    }; \
-    if [ -n "$LIBC_SRC" ]; then cp "$LIBC_SRC" sce_module/libc.prx; else \
-        fetch sce_module/libc.prx \
-          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/v0.5.4/samples/hello_world/sce_module/libc.prx" \
-          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/main/samples/hello_world/sce_module/libc.prx"; \
-    fi; \
-    if [ -n "$FIOS_SRC" ]; then cp "$FIOS_SRC" sce_module/libSceFios2.prx; else \
-        fetch sce_module/libSceFios2.prx \
-          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/v0.5.4/samples/hello_world/sce_module/libSceFios2.prx" \
-          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/main/samples/hello_world/sce_module/libSceFios2.prx"; \
-    fi; \
-    if [ -n "$RIGHT_SRC" ]; then cp "$RIGHT_SRC" sce_sys/about/right.sprx; else \
-        fetch sce_sys/about/right.sprx \
-          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/v0.5.4/samples/hello_world/sce_sys/about/right.sprx" \
-          "https://raw.githubusercontent.com/OpenOrbis/OpenOrbis-PS4-Toolchain/main/samples/hello_world/sce_sys/about/right.sprx"; \
-    fi; \
-    test -s sce_module/libc.prx; \
-    test -s sce_module/libSceFios2.prx; \
-    test -s sce_sys/about/right.sprx; \
-    ls -l sce_module sce_sys/about
+    \
+    # sample Arabic map
+    mkdir -p $STAGE/maps/almatar; \
+    printf 'name=المطار الدولي\nx=-1034.6\ny=-2733.6\nz=13.9\nh=0\n' > $STAGE/maps/almatar/mod.txt; \
+    \
+    for p in "michael:Michael:player_zero" "franklin:Franklin:player_one" "trevor:Trevor:player_two" \
+             "cop:Cop:s_m_y_cop_01" "swat:SWAT:s_m_y_swat_01"; do \
+        IFS=: read -r dir name model <<< "$p"; \
+        mkdir -p $STAGE/peds/$dir; \
+        printf "name=%s\nmodel=%s\n" "$name" "$model" > $STAGE/peds/$dir/mod.txt; \
+    done; \
+    \
+    mkdir -p $STAGE/anims/thriller; \
+    printf 'name=Thriller\ndict=mini@strip_club@private_dance@part1\nclip=priv_dance_p1\n' > $STAGE/anims/thriller/mod.txt; \
+    mkdir -p $STAGE/anims/clap; \
+    printf 'name=Clap\ndict=amb@world_human_cheering@male_a\nclip=base\n' > $STAGE/anims/clap/mod.txt; \
+    \
+    printf '# DARK ZONE settings\nfont=4\ncursorRoot=0\ncursorVehicles=0\ncursorMaps=0\ncursorPeds=0\ncursorAnims=0\n' > $STAGE/settings/config.txt; \
+    \
+    printf '# DARK ZONE — GTA V PS4\n# Supports: 1.53 -> 1.57 (focus 1.56)\n# Regions: US (CUSA00419) + EU/UK (CUSA00411)\n\n[CUSA00419]\n/data/GoldHEN/plugins/darkzone.sprx=true\n\n[CUSA00411]\n/data/GoldHEN/plugins/darkzone.sprx=true\n' > /app/stage/plugins.ini; \
+    \
+    printf 'DARK ZONE v1.0 — GTA V PS4 Mod Menu\n\nSUPPORTED\n=========\n  GTA V 1.53 -> 1.57 (focus 1.56)\n  Regions: US (CUSA00419) + EU/UK (CUSA00411)\n\nINSTALL\n=======\n1. FTP DARKZONE/ folder -> /data/DARKZONE/\n2. darkzone.sprx -> /data/GoldHEN/plugins/darkzone.sprx\n3. plugins.ini -> /data/GoldHEN/plugins.ini\n4. Reboot PS4 (full)\n5. Launch GTA V\n6. Notification: "DARK ZONE v1.0"\n7. Press X + O\n\nMENU\n====\n  VEHICLES   /data/DARKZONE/vehicles/<name>/mod.txt\n  MAPS       /data/DARKZONE/maps/<name>/mod.txt\n  PEDS       /data/DARKZONE/peds/<name>/mod.txt\n  ANIMATIONS /data/DARKZONE/anims/<name>/mod.txt\n  RELOAD     rescan now\n\nARABIC\n======\nPut UTF-8 Arabic in name= fields. If it shows boxes,\ntry font=7 or font=8 in settings/config.txt.\n\nCONTROLS\n========\n  X + O   open / close\n  UP/DOWN navigate\n  X       activate\n  O       back\n\nNO ORBX NEEDED\n' > $STAGE/README.txt; \
+    \
+    cd /app/stage && zip -r /app/DARKZONE.zip *; \
+    ls -la /app/DARKZONE.zip
 
-# ─────────────────────────────────────── build pkg
-RUN make -j
-
-# ─────────────────────────────────────── verify inner PFS contents
-RUN set -eux; \
-    ls -la /app/*.pkg /app/pkg.gp4 2>&1 || true; \
-    test -f darkzone.pkg; \
-    rm -rf /tmp/pkgcheck; mkdir -p /tmp/pkgcheck; \
-    /opt/orbis/bin/linux/PkgTool.Core pkg_extract darkzone.pkg /tmp/pkgcheck; \
-    find /tmp/pkgcheck -type f | sort; \
-    find /tmp/pkgcheck -name libc.prx | grep -q .; \
-    find /tmp/pkgcheck -name libSceFios2.prx | grep -q .; \
-    find /tmp/pkgcheck -name right.sprx | grep -q .; \
-    ls -l darkzone.pkg
-
-# ─────────────────────────────────────── preview generator (8 images)
-RUN cat > make_preview.py << 'PY_EOF'
-import base64, io, os
-from PIL import Image, ImageDraw, ImageFont
-
-os.makedirs('/app/preview_imgs', exist_ok=True)
-
-def load_font(size):
-    try:
-        return ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', size)
-    except Exception:
-        return ImageFont.load_default()
-
-colors = [
-    ((175,82,222), 'PHOTO 1'),
-    ((52,199,89),  'PHOTO 2'),
-    ((255,159,10), 'PHOTO 3'),
-    ((10,132,255), 'PHOTO 4'),
-    ((255,69,58),  'PHOTO 5'),
-    ((90,200,250), 'PHOTO 6'),
-    ((255,55,95),  'PHOTO 7'),
-    ((94,92,230),  'PHOTO 8'),
-]
-
-grid_items = []
-for i,(rgb,label) in enumerate(colors, 1):
-    im = Image.new('RGB', (360,360), rgb)
-    d = ImageDraw.Draw(im)
-    d.text((180,180), label, fill='white', anchor='mm', font=load_font(52))
-    jp = f'/app/preview_imgs/photo_{i}.jpg'
-    im.save(jp, 'JPEG', quality=75)
-    buf = io.BytesIO(); im.save(buf, 'JPEG', quality=75)
-    b64 = 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode()
-    grid_items.append(
-        f'<a href="#"><img src="{b64}"><span>photo_{i}.jpg</span></a>'
-    )
-grid_html = '\n    '.join(grid_items)
-
-logo = Image.new('RGB', (256,256), (15,8,35))
-ld = ImageDraw.Draw(logo)
-ld.ellipse([12,12,244,244], outline=(212,168,255), width=8)
-ld.text((128,128), 'DZ', fill=(212,168,255), font=load_font(110), anchor='mm')
-lbuf = io.BytesIO(); logo.save(lbuf, 'PNG')
-logo_b64 = 'data:image/png;base64,' + base64.b64encode(lbuf.getvalue()).decode()
-
-TEMPLATE = r'''<!doctype html>
-<html lang="ar" dir="rtl"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>دارك زون — معاينة</title>
-<style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:radial-gradient(circle at 50% 0%,#1a0d3a 0%,#0a0618 60%);color:#e8e0f5;margin:0;padding:16px;min-height:100vh;direction:rtl}
-html[lang="en"] body{direction:ltr}
-[data-lang="ar"] .en{display:none}
-[data-lang="en"] .ar{display:none}
-.lang-btn{position:fixed;top:12px;left:12px;background:#150c2e;border:1px solid #2a1f3d;color:#d4a8ff;padding:8px 14px;border-radius:20px;font-size:13px;cursor:pointer;font-weight:600;z-index:100}
-html[lang="en"] .lang-btn{left:auto;right:12px}
-.header{text-align:center;margin-bottom:20px}
-.logo{width:96px;height:96px;border-radius:22px;margin:0 auto 12px;display:block;box-shadow:0 0 40px rgba(175,82,222,.6),0 4px 20px rgba(0,0,0,.5);border:2px solid #af52de}
-h1{font-size:24px;margin:0 0 4px;color:#d4a8ff;font-weight:800;letter-spacing:.5px}
-.subtitle{color:#8a7aa8;font-size:13px;margin:0}
-.modes{display:flex;gap:8px;margin-bottom:14px}
-.modes button{flex:1;padding:16px 8px;border:2px solid #2a1f3d;border-radius:14px;font-size:15px;background:#150c2e;color:#b8a8d8;cursor:pointer;font-weight:700;transition:all .2s;display:flex;flex-direction:column;align-items:center;gap:4px}
-.modes button .en{font-size:11px;opacity:.7;font-weight:500}
-.modes button.active{background:linear-gradient(135deg,#af52de,#6a1fbd);color:#fff;border-color:#af52de;box-shadow:0 6px 24px rgba(175,82,222,.5);transform:translateY(-1px)}
-#status{padding:14px 16px;border-radius:14px;background:#150c2e;border:1px solid #2a1f3d;margin-bottom:14px;text-align:center;font-size:15px;font-weight:600;transition:all .3s}
-.recv #status{background:linear-gradient(135deg,#1f7a4d,#34c759);color:#fff;border-color:#34c759}
-.send #status{background:linear-gradient(135deg,#8a5a20,#ff9f0a);color:#fff;border-color:#ff9f0a}
-.upload,.browse{display:none}
-.recv .browse{display:block}
-.send .upload{display:block}
-.upload input{display:none}
-.upload label{display:block;padding:44px 20px;border:2px dashed #af52de;border-radius:18px;text-align:center;font-size:16px;cursor:pointer;color:#d4a8ff;background:rgba(175,82,222,.08);font-weight:700}
-.upload label .en{display:block;font-size:12px;opacity:.7;margin-top:4px;font-weight:500}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
-.grid a{display:block;text-decoration:none;color:#e8e0f5;background:#150c2e;border:1px solid #2a1f3d;border-radius:10px;overflow:hidden}
-.grid img{width:100%;height:120px;object-fit:cover;display:block}
-.grid span{display:block;font-size:11px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b8a8d8}
-.qr-section{background:#150c2e;border:1px solid #2a1f3d;border-radius:14px;padding:16px;margin-top:16px;text-align:center}
-.qr-section h3{margin:0 0 12px;font-size:14px;color:#d4a8ff;font-weight:700}
-.qr-section h3 .en{display:block;font-size:11px;opacity:.7;font-weight:500;margin-top:2px}
-#qrcode{display:inline-block;background:#fff;padding:12px;border-radius:14px;box-shadow:0 4px 20px rgba(175,82,222,.3)}
-#qrcode img{display:block;width:200px;height:200px}
-.url-text{margin-top:12px;font-size:13px;color:#d4a8ff;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#0a0618;padding:10px 14px;border-radius:10px;display:inline-block;direction:ltr;border:1px solid #2a1f3d;letter-spacing:.3px;text-align:center}
-.url-text .label{display:block;font-size:10px;color:#8a7aa8;margin-bottom:4px;font-family:system-ui,sans-serif;letter-spacing:0}
-.url-text .link{color:#d4a8ff;font-weight:700;font-size:14px}
-.footer{text-align:center;margin-top:24px;padding-top:20px;border-top:1px solid #2a1f3d;color:#6a5a88;font-size:12px}
-.footer p{margin:4px 0}
-.brand-footer{font-weight:800;color:#d4a8ff;letter-spacing:1px;font-size:13px;margin-bottom:6px}
-.preview-badge{display:inline-block;background:#af52de;color:#fff;padding:4px 12px;border-radius:12px;font-size:11px;font-weight:700;margin-bottom:8px}
-</style>
-<button class="lang-btn" onclick="toggleLang()">🌐 EN</button>
-<div id="root" class="recv">
-  <div class="header">
-    <div class="preview-badge">معاينة — Preview</div>
-    <img src="__LOGO__" class="logo" alt="Dark Zone">
-    <h1><span class="ar">دارك زون</span><span class="en">Dark Zone</span></h1>
-    <p class="subtitle"><span class="ar">جسر الصور — PS4 Photo Bridge</span><span class="en">Photo Bridge — PS4</span></p>
-  </div>
-  <div class="modes">
-    <button data-mode="recv" class="active"><span class="ar">📥 استقبال</span><span class="en">📥 Receive</span></button>
-    <button data-mode="idle"><span class="ar">⏸️ إيقاف</span><span class="en">⏸️ Stop</span></button>
-    <button data-mode="send"><span class="ar">📤 إرسال</span><span class="en">📤 Send</span></button>
-  </div>
-  <div id="status"></div>
-  <div class="upload">
-    <label for="file">
-      <span class="ar">📸 اضغط هنا لاختيار صور من هاتفك</span>
-      <span class="en">📸 Tap to pick photos from your phone</span>
-    </label>
-    <input id="file" type="file" accept="image/*" multiple>
-  </div>
-  <div class="browse"><div id="grid" class="grid">
-    __GRID__
-  </div></div>
-  <div class="qr-section">
-    <h3><span class="ar">رمز QR للاتصال السريع</span><span class="en">Quick-connect QR code</span></h3>
-    <div id="qrcode"></div>
-    <div class="url-text" id="urltext">
-      <span class="label"><span class="ar">الرابط</span><span class="en">URL</span></span>
-      <span class="link" id="urllink">—</span>
-    </div>
-  </div>
-  <div class="footer">
-    <div class="brand-footer">DARK ZONE</div>
-    <p>© 2026 Dark Zone</p>
-  </div>
-</div>
-<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-<script>
-const $=s=>document.querySelector(s),root=$('#root'),status=$('#status');
-function applyLang(l){
-  document.documentElement.lang=l;
-  document.documentElement.dir=l==='ar'?'rtl':'ltr';
-  document.body.dataset.lang=l;
-  localStorage.setItem('lang',l);
-  document.querySelector('.lang-btn').textContent=l==='ar'?'🌐 EN':'🌐 ع';
-}
-function toggleLang(){ applyLang(document.documentElement.lang==='ar'?'en':'ar'); updateStatus(); }
-function statusMsg(mode){
-  const lang=document.documentElement.lang;
-  if(lang==='en'){
-    if(mode==='recv')return '📥 Tap a photo to download it to your phone';
-    if(mode==='send')return '📤 Send photos from your phone to PS4';
-    return '⏸️ Idle';
-  }
-  if(mode==='recv')return '📥 اضغط على صورة لتحميلها على هاتفك';
-  if(mode==='send')return '📤 أرسل صوراً من هاتفك إلى السوني';
-  return '⏸️ التطبيق في وضع الانتظار';
-}
-let curMode='recv';
-function updateStatus(){ status.textContent=statusMsg(curMode); }
-document.querySelectorAll('.modes button').forEach(b=>{
-  b.onclick=()=>{
-    curMode=b.dataset.mode;
-    root.className=curMode;
-    document.querySelectorAll('.modes button').forEach(x=>x.classList.toggle('active', x.dataset.mode===curMode));
-    updateStatus();
-  };
-});
-applyLang(localStorage.getItem('lang')||'ar');
-updateStatus();
-const PREVIEW_URL = 'http://192.168.1.100:8080/';
-$('#urllink').textContent = PREVIEW_URL;
-if(window.qrcode){
-  try{
-    var qr=qrcode(0,'M');
-    qr.addData(PREVIEW_URL);
-    qr.make();
-    $('#qrcode').innerHTML=qr.createImgTag(4,8);
-  }catch(e){$('#qrcode').innerHTML='<p>QR error</p>'}
-}else{
-  $('#qrcode').innerHTML='<p>QR lib not loaded</p>';
-}
-</script></html>'''
-
-html = (TEMPLATE
-    .replace('__LOGO__', logo_b64)
-    .replace('__GRID__', grid_html))
-with open('/app/preview.html','w',encoding='utf-8') as f:
-    f.write(html)
-print('preview.html written:', os.path.getsize('/app/preview.html'))
-PY_EOF
-
-RUN python3 make_preview.py
-
-RUN set -eux; \
-    rm -f /app/preview.zip; \
-    zip -j /app/preview.zip /app/preview.html \
-        /app/preview_imgs/photo_1.jpg \
-        /app/preview_imgs/photo_2.jpg \
-        /app/preview_imgs/photo_3.jpg \
-        /app/preview_imgs/photo_4.jpg \
-        /app/preview_imgs/photo_5.jpg \
-        /app/preview_imgs/photo_6.jpg \
-        /app/preview_imgs/photo_7.jpg \
-        /app/preview_imgs/photo_8.jpg; \
-    ls -la /app/preview.zip /app/preview.html
-
-# ─────────────────────────────────────── server.py
-RUN cat > server.py << 'PY_EOF'
-import http.server, socketserver, os, urllib.parse
-
+# ═════════════════════════════════════════════════════════════
+#   RENDER SERVER — reads $PORT automatically
+# ═════════════════════════════════════════════════════════════
+RUN cat > /app/server.py << 'PYEOF'
+import http.server, socketserver, os, sys
 PORT = int(os.environ.get("PORT", "8080"))
-DIR = "/app"
+ZIP = "/app/DARKZONE.zip"
+
+PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>DARK ZONE</title>
+<style>
+body { font-family: sans-serif; padding: 24px; background:#0a0618; color:#e8e0f5; }
+h1 { color:#3a90ff; letter-spacing:2px; }
+a.dl { display:inline-block; padding:12px 24px; background:#3a90ff; color:#000;
+       text-decoration:none; border-radius:6px; font-weight:bold; margin:12px 0; }
+pre { background:#111; padding:12px; border-radius:6px; color:#c8c8c8; overflow:auto; }
+small { color:#888; }
+</style></head><body>
+<h1>DARK ZONE v1.0</h1>
+<p>GTA V PS4 — 1.53 → 1.57 (focus 1.56) &nbsp;|&nbsp; US + EU</p>
+<a class="dl" href="/dl">⬇ DARKZONE.zip</a>
+<h3>Install</h3>
+<pre>1. Unzip
+2. DARKZONE/  →  /data/DARKZONE/
+3. darkzone.sprx  →  /data/GoldHEN/plugins/darkzone.sprx
+4. plugins.ini  →  /data/GoldHEN/plugins.ini
+5. Reboot PS4, launch GTA V
+6. Press X + O</pre>
+<h3>Menu</h3>
+<pre>VEHICLES   /data/DARKZONE/vehicles/&lt;name&gt;/mod.txt
+MAPS       /data/DARKZONE/maps/&lt;name&gt;/mod.txt
+PEDS       /data/DARKZONE/peds/&lt;name&gt;/mod.txt
+ANIMATIONS /data/DARKZONE/anims/&lt;name&gt;/mod.txt
+RELOAD     rescan folder</pre>
+<p><small>No Orbx needed &nbsp;|&nbsp; Auto-scan every 5 min &nbsp;|&nbsp; Arabic supported</small></p>
+</body></html>"""
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        path = urllib.parse.urlparse(self.path).path
-        if path in ("/", ""):
-            pkgs = []
-            previews = []
-            try:
-                for f in sorted(os.listdir(DIR)):
-                    if f.endswith(".pkg") or f == "eboot.bin":
-                        pkgs.append(f)
-                    elif f in ("preview.html", "preview.zip"):
-                        previews.append(f)
-            except Exception:
-                pass
-            body = ("<html><body style='font-family:sans-serif;padding:20px;"
-                    "background:#0a0618;color:#e8e0f5'>"
-                    "<h1 style='color:#d4a8ff'>Dark Zone v6.08</h1>")
-            body += "<h2 style='color:#d4a8ff;font-size:16px'>التثبيت — Install</h2>"
-            for f in pkgs:
-                body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
-            body += "<h2 style='color:#d4a8ff;font-size:16px'>المعاينة — Preview</h2>"
-            for f in previews:
-                body += f'<p><a href="/{f}" style="color:#af52de">{f}</a></p>'
-            body += "</body></html>"
+        if self.path in ("/", ""):
+            body = PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body.encode())
+            self.wfile.write(body)
+        elif self.path == "/dl":
+            if not os.path.isfile(ZIP):
+                self.send_response(404); self.end_headers(); return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(os.path.getsize(ZIP)))
+            self.send_header("Content-Disposition",
+                             'attachment; filename="DARKZONE.zip"')
+            self.end_headers()
+            with open(ZIP, "rb") as f:
+                while True:
+                    c = f.read(65536)
+                    if not c: break
+                    self.wfile.write(c)
+        elif self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ok")
         else:
-            fname = os.path.basename(path)
-            fpath = os.path.join(DIR, fname)
-            if os.path.isfile(fpath):
-                ctype = "application/octet-stream"
-                if fname.endswith(".html"):
-                    ctype = "text/html; charset=utf-8"
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(os.path.getsize(fpath)))
-                if fname.endswith((".pkg", ".zip")):
-                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                self.end_headers()
-                with open(fpath, "rb") as f:
-                    while True:
-                        c = f.read(65536)
-                        if not c: break
-                        self.wfile.write(c)
-            else:
-                self.send_response(404)
-                self.end_headers()
-    def log_message(self, *a): pass
+            self.send_response(404); self.end_headers()
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
 socketserver.TCPServer.allow_reuse_address = True
 with socketserver.TCPServer(("0.0.0.0", PORT), H) as s:
+    sys.stderr.write("DARK ZONE server on port %d\n" % PORT)
     s.serve_forever()
-PY_EOF
+PYEOF
 
 EXPOSE 8080
 CMD ["python3", "/app/server.py"]
