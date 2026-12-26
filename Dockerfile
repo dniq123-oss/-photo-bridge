@@ -24,7 +24,6 @@ import pathlib
 ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
 SRC.mkdir(parents=True, exist_ok=True)
 
-# ─── compat.h — locale_t + isascii + fdopen + *_l + nanosleep
 (SRC / "compat.h").write_text(r'''#pragma once
 #include <stdint.h>
 #include <stdio.h>
@@ -55,7 +54,6 @@ struct timespec;
 int nanosleep(const struct timespec *req, struct timespec *rem);
 #endif
 
-/* libc++ locale stubs */
 static inline int isalpha_l (int c, locale_t l) { (void)l; return isalpha(c);  }
 static inline int isalnum_l (int c, locale_t l) { (void)l; return isalnum(c);  }
 static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\t'); }
@@ -156,7 +154,6 @@ private:
 };
 ''')
 
-# ─── notify.hpp — بدون messageLength
 (SRC / "notify.hpp").write_text(r'''#pragma once
 #include <orbis/libkernel.h>
 #include <cstring>
@@ -532,7 +529,6 @@ void UI::draw(){
 }
 ''')
 
-# ─── main.cpp — use pthread instead of sceKernelCreateThread
 (SRC / "main.cpp").write_text(r'''#include "notify.hpp"
 #include "input.hpp"
 #include "ui.hpp"
@@ -741,6 +737,7 @@ extern "C" int module_stop(size_t args, const void* argp) {
 }
 ''')
 
+# ─── Makefile — REMOVED -e _init, link libs directly (OpenOrbis v0.5.4 style)
 (ROOT / "Makefile").write_text(r'''TARGET           := darkzone
 OO_PS4_TOOLCHAIN := /opt/orbis
 SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp src/gta_native.cpp
@@ -750,8 +747,11 @@ CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++1
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES) \
             -include src/compat.h
-LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
-            -L$(OO_PS4_TOOLCHAIN)/lib $(OO_PS4_TOOLCHAIN)/lib/libc++.a \
+LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x --eh-frame-hdr \
+            -L$(OO_PS4_TOOLCHAIN)/lib \
+            $(OO_PS4_TOOLCHAIN)/lib/crt1.o \
+            $(OO_PS4_TOOLCHAIN)/lib/libc++.a \
+            $(OO_PS4_TOOLCHAIN)/lib/libc++abi.a \
             -lc -lpthread -lSceLibcInternal -lkernel -lScePad
 all: $(TARGET).sprx
 %.o: %.cpp
