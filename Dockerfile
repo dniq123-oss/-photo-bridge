@@ -24,12 +24,13 @@ import pathlib
 ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
 SRC.mkdir(parents=True, exist_ok=True)
 
-# ─── compat.h — locale_t + isascii + fdopen + all *_l ctype stubs
+# ─── compat.h — locale_t + isascii + fdopen + *_l + nanosleep
 (SRC / "compat.h").write_text(r'''#pragma once
 #include <stdint.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <stdlib.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,7 +50,12 @@ static inline int isascii(int c) {
 FILE *fdopen(int fd, const char *mode);
 #endif
 
-/* libc++ locale stubs — musl doesn't ship *_l by default */
+#ifndef nanosleep
+struct timespec;
+int nanosleep(const struct timespec *req, struct timespec *rem);
+#endif
+
+/* libc++ locale stubs */
 static inline int isalpha_l (int c, locale_t l) { (void)l; return isalpha(c);  }
 static inline int isalnum_l (int c, locale_t l) { (void)l; return isalnum(c);  }
 static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\t'); }
@@ -150,6 +156,7 @@ private:
 };
 ''')
 
+# ─── notify.hpp — بدون messageLength
 (SRC / "notify.hpp").write_text(r'''#pragma once
 #include <orbis/libkernel.h>
 #include <cstring>
@@ -158,7 +165,6 @@ inline void dz_toast(const char* title, const char* msg) {
     OrbisNotificationRequest req;
     std::memset(&req, 0, sizeof(req));
     std::snprintf(req.message, sizeof(req.message), "%s\n%s", title, msg);
-    req.messageLength = (int32_t)std::strlen(req.message);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 ''')
@@ -190,7 +196,6 @@ private:
 };
 ''')
 
-# ─── scanner.cpp — no <sstream>, manual concat
 (SRC / "scanner.cpp").write_text(r'''#include "scanner.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -527,6 +532,7 @@ void UI::draw(){
 }
 ''')
 
+# ─── main.cpp — use pthread instead of sceKernelCreateThread
 (SRC / "main.cpp").write_text(r'''#include "notify.hpp"
 #include "input.hpp"
 #include "ui.hpp"
@@ -535,6 +541,7 @@ void UI::draw(){
 #include "systems.hpp"
 #include "gta_native.hpp"
 #include <orbis/libkernel.h>
+#include <pthread.h>
 #include <atomic>
 #include <string>
 #include <vector>
@@ -545,6 +552,7 @@ static Settings g_set;
 static Input g_pad;
 static std::atomic<bool> g_running{false};
 static std::string g_root = "/data/DARKZONE";
+static pthread_t g_thread;
 
 enum class Screen { Root, Vehicles, Maps, Peds, Anims };
 static Screen g_screen = Screen::Root;
@@ -720,8 +728,7 @@ extern "C" int module_start(size_t args, const void* argp) {
     doRescan(true);
     g_pad.open();
     g_running.store(true);
-    SceUID th = sceKernelCreateThread("dz_main", (void*)worker, 0x1001, 0x10000, 0, nullptr);
-    if (th >= 0) sceKernelStartThread(th, 0, nullptr);
+    pthread_create(&g_thread, nullptr, worker, nullptr);
     return 0;
 }
 extern "C" int module_stop(size_t args, const void* argp) {
@@ -745,7 +752,7 @@ CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++1
             -include src/compat.h
 LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
             -L$(OO_PS4_TOOLCHAIN)/lib $(OO_PS4_TOOLCHAIN)/lib/libc++.a \
-            -lSceLibcInternal -lkernel -lScePad
+            -lc -lpthread -lSceLibcInternal -lkernel -lScePad
 all: $(TARGET).sprx
 %.o: %.cpp
 	clang++ $(CFLAGS) -c $< -o $@
