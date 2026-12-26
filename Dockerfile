@@ -735,9 +735,14 @@ extern "C" int module_stop(size_t args, const void* argp) {
     Sys::clearSpawned();
     return 0;
 }
+
+// main() required by crt1.o when linking with -pie
+extern "C" int main(int argc, char** argv) {
+    (void)argc; (void)argv;
+    return 0;
+}
 ''')
 
-# ─── Makefile — REMOVED -e _init, link libs directly (OpenOrbis v0.5.4 style)
 (ROOT / "Makefile").write_text(r'''TARGET           := darkzone
 OO_PS4_TOOLCHAIN := /opt/orbis
 SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp src/gta_native.cpp
