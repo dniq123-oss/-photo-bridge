@@ -1,12 +1,10 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# ─── dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang lld make wget ca-certificates python3 zip \
     && rm -rf /var/lib/apt/lists/*
 
-# ─── OpenOrbis PS4 Toolchain v0.5.4
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
@@ -21,13 +19,32 @@ RUN set -eux; \
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 WORKDIR /app
 
-# ═════════════════════════════════════════════════════════════
-#   SOURCES
-# ═════════════════════════════════════════════════════════════
 RUN python3 - << 'PYEOF'
 import pathlib
 ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
 SRC.mkdir(parents=True, exist_ok=True)
+
+# ─── compat.h — يعرّف locale_t و isascii لـ libc++ 11 على musl
+(SRC / "compat.h").write_text(r'''#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef __locale_t_defined
+#define __locale_t_defined
+struct __locale_struct;
+typedef struct __locale_struct *locale_t;
+#endif
+
+static inline int isascii(int c) {
+    return (c & ~0x7f) == 0;
+}
+
+#ifdef __cplusplus
+}
+#endif
+''')
 
 (SRC / "gta_native.cpp").write_text(r'''#include <cstdint>
 extern "C" void     nativeInit(uint64_t h)   { (void)h; }
@@ -148,7 +165,6 @@ private:
 };
 ''')
 
-# scanner.cpp — POSIX dirent, no std::filesystem
 (SRC / "scanner.cpp").write_text(r'''#include "scanner.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -265,7 +281,6 @@ public:
 };
 ''')
 
-# settings.cpp — mkdir, no std::filesystem
 (SRC / "settings.cpp").write_text(r'''#include "settings.hpp"
 #include <fstream>
 #include <sys/stat.h>
@@ -300,7 +315,7 @@ void Settings::load() {
 }
 void Settings::save() {
     std::string dir = root + "/settings";
-    mkdir(dir.c_str(), 0777); // ignore error if exists
+    mkdir(dir.c_str(), 0777);
     std::string path = dir + "/config.txt";
     std::ofstream f(path.c_str());
     if (!f) return;
@@ -674,7 +689,6 @@ extern "C" int module_stop(size_t args, const void* argp) {
 }
 ''')
 
-# ─── MAKE FILE (FIXED) ──────────────────────────────────────
 (ROOT / "Makefile").write_text(r'''TARGET           := darkzone
 OO_PS4_TOOLCHAIN := /opt/orbis
 SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp src/gta_native.cpp
@@ -682,7 +696,8 @@ OBJS := $(SRCS:.cpp=.o)
 INCLUDES := -I$(OO_PS4_TOOLCHAIN)/include -I$(OO_PS4_TOOLCHAIN)/include/c++/v1 -Isrc
 CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-            -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES)
+            -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES) \
+            -include src/compat.h
 LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
             -L$(OO_PS4_TOOLCHAIN)/lib $(OO_PS4_TOOLCHAIN)/lib/libc++.a \
             -lSceLibcInternal -lkernel -lScePad
@@ -701,137 +716,4 @@ clean:
 print("OK -> /app/dz")
 PYEOF
 
-# ─── build sprx
 RUN cd /app/dz && make -j 2>&1 | tee /tmp/build.log; test -f /app/dz/darkzone.sprx
-
-# ═════════════════════════════════════════════════════════════
-#   STAGE — DARKZONE folder + plugins.ini + README
-# ═════════════════════════════════════════════════════════════
-RUN set -eux; \
-    STAGE=/app/stage/DARKZONE; \
-    mkdir -p $STAGE/vehicles $STAGE/maps $STAGE/peds $STAGE/anims $STAGE/settings; \
-    cp /app/dz/darkzone.sprx $STAGE/; \
-    \
-    for v in "adder:Adder:super" "zentorno:Zentorno:super" "t20:T20:super" \
-             "osiris:Osiris:super" "entityxf:Entity XF:super" "cheetah:Cheetah:super" \
-             "sultan:Sultan:sports" "kuruma:Kuruma:sports" "elegy2:Elegy RH8:sports" \
-             "comet2:Comet:sports" "banshee:Banshee:sports" "infernus:Infernus:super"; do \
-        IFS=: read -r model name cat <<< "$v"; \
-        mkdir -p $STAGE/vehicles/$model; \
-        printf "name=%s\nmodel=%s\ncategory=%s\n" "$name" "$model" "$cat" > $STAGE/vehicles/$model/mod.txt; \
-    done; \
-    \
-    for m in "airport:Airport:-1034.6:-2733.6:13.9" \
-             "maze_bank:Maze Bank Roof:-75:-818:326" \
-             "chiliad:Mount Chiliad:450:5566:806" \
-             "zancudo:Fort Zancudo:-2359.6:3248.5:32.8" \
-             "sandy:Sandy Shores:1700:3700:35" \
-             "paleto:Paleto Bay:-137:6366:31" \
-             "vespucci:Vespucci Beach:-1370:-1250:4"; do \
-        IFS=: read -r dir name x y z <<< "$m"; \
-        mkdir -p $STAGE/maps/$dir; \
-        printf "name=%s\nx=%s\ny=%s\nz=%s\nh=0\n" "$name" "$x" "$y" "$z" > $STAGE/maps/$dir/mod.txt; \
-    done; \
-    \
-    mkdir -p $STAGE/maps/almatar; \
-    printf 'name=المطار الدولي\nx=-1034.6\ny=-2733.6\nz=13.9\nh=0\n' > $STAGE/maps/almatar/mod.txt; \
-    \
-    for p in "michael:Michael:player_zero" "franklin:Franklin:player_one" "trevor:Trevor:player_two" \
-             "cop:Cop:s_m_y_cop_01" "swat:SWAT:s_m_y_swat_01"; do \
-        IFS=: read -r dir name model <<< "$p"; \
-        mkdir -p $STAGE/peds/$dir; \
-        printf "name=%s\nmodel=%s\n" "$name" "$model" > $STAGE/peds/$dir/mod.txt; \
-    done; \
-    \
-    mkdir -p $STAGE/anims/thriller; \
-    printf 'name=Thriller\ndict=mini@strip_club@private_dance@part1\nclip=priv_dance_p1\n' > $STAGE/anims/thriller/mod.txt; \
-    mkdir -p $STAGE/anims/clap; \
-    printf 'name=Clap\ndict=amb@world_human_cheering@male_a\nclip=base\n' > $STAGE/anims/clap/mod.txt; \
-    \
-    printf '# DARK ZONE settings\nfont=4\ncursorRoot=0\ncursorVehicles=0\ncursorMaps=0\ncursorPeds=0\ncursorAnims=0\n' > $STAGE/settings/config.txt; \
-    \
-    printf '# DARK ZONE — GTA V PS4\n# Supports: 1.53 -> 1.57 (focus 1.56)\n# Regions: US (CUSA00419) + EU/UK (CUSA00411)\n\n[CUSA00419]\n/data/GoldHEN/plugins/darkzone.sprx=true\n\n[CUSA00411]\n/data/GoldHEN/plugins/darkzone.sprx=true\n' > /app/stage/plugins.ini; \
-    \
-    printf 'DARK ZONE v1.0 — GTA V PS4 Mod Menu\n\nSUPPORTED\n=========\n  GTA V 1.53 -> 1.57 (focus 1.56)\n  Regions: US (CUSA00419) + EU/UK (CUSA00411)\n\nINSTALL\n=======\n1. FTP DARKZONE/ folder -> /data/DARKZONE/\n2. darkzone.sprx -> /data/GoldHEN/plugins/darkzone.sprx\n3. plugins.ini -> /data/GoldHEN/plugins.ini\n4. Reboot PS4 (full)\n5. Launch GTA V\n6. Notification: "DARK ZONE v1.0"\n7. Press X + O\n\nMENU\n====\n  VEHICLES   /data/DARKZONE/vehicles/<name>/mod.txt\n  MAPS       /data/DARKZONE/maps/<name>/mod.txt\n  PEDS       /data/DARKZONE/peds/<name>/mod.txt\n  ANIMATIONS /data/DARKZONE/anims/<name>/mod.txt\n  RELOAD     rescan now\n\nARABIC\n======\nPut UTF-8 Arabic in name= fields. If it shows boxes,\ntry font=7 or font=8 in settings/config.txt.\n\nCONTROLS\n========\n  X + O   open / close\n  UP/DOWN navigate\n  X       activate\n  O       back\n\nNO ORBX NEEDED\n' > $STAGE/README.txt; \
-    \
-    cd /app/stage && zip -r /app/DARKZONE.zip *; \
-    ls -la /app/DARKZONE.zip
-
-# ═════════════════════════════════════════════════════════════
-#   RENDER SERVER — reads $PORT automatically
-# ═════════════════════════════════════════════════════════════
-RUN cat > /app/server.py << 'PYEOF'
-import http.server, socketserver, os, sys
-PORT = int(os.environ.get("PORT", "8080"))
-ZIP = "/app/DARKZONE.zip"
-
-PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>DARK ZONE</title>
-<style>
-body { font-family: sans-serif; padding: 24px; background:#0a0618; color:#e8e0f5; }
-h1 { color:#3a90ff; letter-spacing:2px; }
-a.dl { display:inline-block; padding:12px 24px; background:#3a90ff; color:#000;
-       text-decoration:none; border-radius:6px; font-weight:bold; margin:12px 0; }
-pre { background:#111; padding:12px; border-radius:6px; color:#c8c8c8; overflow:auto; }
-small { color:#888; }
-</style></head><body>
-<h1>DARK ZONE v1.0</h1>
-<p>GTA V PS4 — 1.53 → 1.57 (focus 1.56) &nbsp;|&nbsp; US + EU</p>
-<a class="dl" href="/dl">⬇ DARKZONE.zip</a>
-<h3>Install</h3>
-<pre>1. Unzip
-2. DARKZONE/  →  /data/DARKZONE/
-3. darkzone.sprx  →  /data/GoldHEN/plugins/darkzone.sprx
-4. plugins.ini  →  /data/GoldHEN/plugins.ini
-5. Reboot PS4, launch GTA V
-6. Press X + O</pre>
-<h3>Menu</h3>
-<pre>VEHICLES   /data/DARKZONE/vehicles/&lt;name&gt;/mod.txt
-MAPS       /data/DARKZONE/maps/&lt;name&gt;/mod.txt
-PEDS       /data/DARKZONE/peds/&lt;name&gt;/mod.txt
-ANIMATIONS /data/DARKZONE/anims/&lt;name&gt;/mod.txt
-RELOAD     rescan folder</pre>
-<p><small>No Orbx needed &nbsp;|&nbsp; Auto-scan every 5 min &nbsp;|&nbsp; Arabic supported</small></p>
-</body></html>"""
-
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path in ("/", ""):
-            body = PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path == "/dl":
-            if not os.path.isfile(ZIP):
-                self.send_response(404); self.end_headers(); return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Length", str(os.path.getsize(ZIP)))
-            self.send_header("Content-Disposition",
-                             'attachment; filename="DARKZONE.zip"')
-            self.end_headers()
-            with open(ZIP, "rb") as f:
-                while True:
-                    c = f.read(65536)
-                    if not c: break
-                    self.wfile.write(c)
-        elif self.path == "/health":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"ok")
-        else:
-            self.send_response(404); self.end_headers()
-    def log_message(self, fmt, *args):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
-
-socketserver.TCPServer.allow_reuse_address = True
-with socketserver.TCPServer(("0.0.0.0", PORT), H) as s:
-    sys.stderr.write("DARK ZONE server on port %d\n" % PORT)
-    s.serve_forever()
-PYEOF
-
-EXPOSE 8080
-CMD ["python3", "/app/server.py"]
