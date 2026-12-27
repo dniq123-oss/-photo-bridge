@@ -3,23 +3,45 @@ SHELL ["/bin/bash", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang lld make wget ca-certificates python3 zip \
+    clang lld make git wget ca-certificates python3 zip \
     && rm -rf /var/lib/apt/lists/*
 
+# OpenOrbis
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
-    mkdir -p /tmp/x; \
-    tar -xzf /tmp/orbis.tar.gz -C /tmp/x; \
+    mkdir -p /tmp/x; tar -xzf /tmp/orbis.tar.gz -C /tmp/x; \
     ROOT=$(find /tmp/x -path '*/include/orbis/libkernel.h' | head -1 | xargs -r dirname | xargs -r dirname | xargs -r dirname); \
-    mkdir -p /opt/orbis; \
-    cp -a "$ROOT"/. /opt/orbis/; \
+    mkdir -p /opt/orbis; cp -a "$ROOT"/. /opt/orbis/; \
     chmod +x /opt/orbis/bin/linux/* 2>/dev/null || true; \
     rm -rf /tmp/x /tmp/orbis.tar.gz
 
+# GoldHEN Plugins SDK — find/build CRT and hook lib
+RUN set -eux; \
+    git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK /opt/GoldHEN_SDK 2>&1 || true; \
+    echo "=== SDK top-level ==="; ls -la /opt/GoldHEN_SDK/ || true; \
+    echo "=== searching for crtprx ==="; find /opt/GoldHEN_SDK /opt/orbis -name '*crt*.o' 2>/dev/null | sort | head -20 || true; \
+    echo "=== searching for hook libs ==="; find /opt/GoldHEN_SDK /opt/orbis -name '*Hook*.a' -o -name '*GoldHEN*.a' 2>/dev/null | sort | head -20 || true; \
+    mkdir -p /opt/sdk_libs; \
+    CRTPRX=$(find /opt/GoldHEN_SDK /opt/orbis -name 'crtprx.o' 2>/dev/null | head -1); \
+    if [ -z "$CRTPRX" ]; then \
+        echo "=== no crtprx.o found — trying to build SDK ==="; \
+        cd /opt/GoldHEN_SDK && (make 2>&1 | tail -30 || true); \
+        CRTPRX=$(find /opt/GoldHEN_SDK /opt/orbis -name 'crtprx.o' 2>/dev/null | head -1); \
+    fi; \
+    echo "CRTPRX=$CRTPRX"; \
+    if [ -z "$CRTPRX" ]; then echo "FATAL: no crtprx.o"; exit 1; fi; \
+    cp "$CRTPRX" /opt/sdk_libs/crtprx.o; \
+    HOOK=$(find /opt/GoldHEN_SDK -name 'libGoldHEN_Hook.a' 2>/dev/null | head -1); \
+    echo "HOOK=$HOOK"; \
+    if [ -n "$HOOK" ]; then cp "$HOOK" /opt/sdk_libs/; fi; \
+    ls -la /opt/sdk_libs/
+
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
+ENV GOLDHEN_SDK=/opt/GoldHEN_SDK
 WORKDIR /app
 
+# ─── SOURCES ─────────────────────────────────────────────────
 RUN python3 - << 'PYEOF'
 import pathlib
 ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
@@ -31,30 +53,22 @@ SRC.mkdir(parents=True, exist_ok=True)
 #include <ctype.h>
 #include <stdlib.h>
 #include <time.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
-
 #ifndef __locale_t_defined
 #define __locale_t_defined
 struct __locale_struct;
 typedef struct __locale_struct *locale_t;
 #endif
-
-static inline int isascii(int c) {
-    return (c & ~0x7f) == 0;
-}
-
+static inline int isascii(int c) { return (c & ~0x7f) == 0; }
 #ifndef fdopen
 FILE *fdopen(int fd, const char *mode);
 #endif
-
 #ifndef nanosleep
 struct timespec;
 int nanosleep(const struct timespec *req, struct timespec *rem);
 #endif
-
 static inline int isalpha_l (int c, locale_t l) { (void)l; return isalpha(c);  }
 static inline int isalnum_l (int c, locale_t l) { (void)l; return isalnum(c);  }
 static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\t'); }
@@ -69,7 +83,6 @@ static inline int isupper_l (int c, locale_t l) { (void)l; return isupper(c);  }
 static inline int isxdigit_l(int c, locale_t l) { (void)l; return isxdigit(c); }
 static inline int tolower_l (int c, locale_t l) { (void)l; return tolower(c);  }
 static inline int toupper_l (int c, locale_t l) { (void)l; return toupper(c);  }
-
 #ifdef __cplusplus
 }
 #endif
@@ -165,6 +178,10 @@ inline void dz_toast(const char* title, const char* msg) {
     std::snprintf(req.message, sizeof(req.message), "%s\n%s", title, msg);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
+inline void dz_log(const char* msg) {
+    FILE* f = fopen("/data/darkzone.log", "a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
 ''')
 
 (SRC / "scanner.hpp").write_text(r'''#pragma once
@@ -179,7 +196,6 @@ class Scanner {
 public:
     std::vector<Entry> vehicles, maps, peds, anims;
     bool loaded = false;
-    int  total() const { return (int)(vehicles.size() + maps.size() + peds.size() + anims.size()); }
     bool scanAll(const std::string& root);
 private:
     void scanDir(const std::string& dir, std::vector<Entry>& out, bool want_coords);
@@ -188,9 +204,6 @@ private:
     static std::string trim(const std::string& s);
     static std::string lower(std::string s);
     static bool isDirectory(const std::string& path);
-    static std::string num(int n);
-    std::string signature();
-    std::string m_sig;
 };
 ''')
 
@@ -218,11 +231,6 @@ bool Scanner::isDirectory(const std::string& path) {
     struct stat st;
     if (stat(path.c_str(), &st) != 0) return false;
     return S_ISDIR(st.st_mode);
-}
-std::string Scanner::num(int n) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%d", n);
-    return std::string(buf);
 }
 std::vector<std::string> Scanner::listSubdirs(const std::string& dir) {
     std::vector<std::string> out;
@@ -277,18 +285,6 @@ void Scanner::scanDir(const std::string& dir, std::vector<Entry>& out, bool want
         out.push_back(std::move(e));
     }
 }
-std::string Scanner::signature() {
-    std::string s;
-    s += num((int)vehicles.size()); s += ",";
-    s += num((int)maps.size());     s += ",";
-    s += num((int)peds.size());     s += ",";
-    s += num((int)anims.size());
-    for (auto& v : vehicles) { s += "|"; s += v.name; s += ":"; s += v.model; }
-    for (auto& m : maps)     { s += "|"; s += m.name; s += ":"; s += num((int)m.x); s += ","; s += num((int)m.y); }
-    for (auto& p : peds)     { s += "|"; s += p.name; s += ":"; s += p.model; }
-    for (auto& a : anims)    { s += "|"; s += a.name; s += ":"; s += a.model; }
-    return s;
-}
 bool Scanner::scanAll(const std::string& root) {
     vehicles.clear(); maps.clear(); peds.clear(); anims.clear();
     scanDir(root + "/vehicles", vehicles, false);
@@ -296,10 +292,7 @@ bool Scanner::scanAll(const std::string& root) {
     scanDir(root + "/peds",     peds,     false);
     scanDir(root + "/anims",    anims,    false);
     loaded = true;
-    std::string sig = signature();
-    bool changed = (sig != m_sig);
-    m_sig = sig;
-    return changed;
+    return true;
 }
 ''')
 
@@ -325,14 +318,12 @@ public:
 #include <cstdlib>
 #include <cctype>
 #include <algorithm>
-
 static std::string tr(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace((unsigned char)s[a])) ++a;
     while (b > a && std::isspace((unsigned char)s[b-1])) --b;
     return s.substr(a, b - a);
 }
-
 void Settings::load() {
     std::string path = root + "/settings/config.txt";
     FILE* f = fopen(path.c_str(), "r");
@@ -353,7 +344,6 @@ void Settings::load() {
     }
     fclose(f);
 }
-
 void Settings::save() {
     std::string dir = root + "/settings";
     mkdir(dir.c_str(), 0777);
@@ -520,7 +510,7 @@ void UI::draw(){
         unsigned char v = en?255:130;
         drawText(items[i].label, X+22, cy+10, 0.62f, act?255:v, act?255:v, act?255:v, false);
         if(!items[i].hint.empty())
-            drawText(items[i].hint, X+W-22, cy+12, 0.42f, 140,140,140, false);
+            drawText(items[i].hint, X+18, cy+30, 0.30f, 140,140,140, false);
         if(en) drawText(">", X+W-40, cy+12, 0.62f, act?255:150, act?255:150, act?255:150, false);
         cy += ROW + GAP;
     }
@@ -548,7 +538,7 @@ static Scanner g_scan;
 static Settings g_set;
 static Input g_pad;
 static std::atomic<bool> g_running{false};
-static std::string g_root = "/data/DARKZONE";
+static std::string g_root = "/data/GoldHEN/plugins/darkzone";
 static pthread_t g_thread;
 
 enum class Screen { Root, Vehicles, Maps, Peds, Anims };
@@ -577,7 +567,7 @@ static void buildRoot() {
 static void buildVehicles() {
     std::vector<Item> v;
     for (auto& e : g_scan.vehicles) v.push_back({ e.name, e.model, true });
-    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/vehicles/", false });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in darkzone/vehicles/", false });
     g_ui.setItems(std::move(v));
     g_ui.cursor = std::min(g_set.cursorVehicles, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
@@ -588,7 +578,7 @@ static void buildVehicles() {
 static void buildMaps() {
     std::vector<Item> v;
     for (auto& e : g_scan.maps) v.push_back({ e.name, e.has_coords ? "teleport" : "no coords", e.has_coords });
-    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/maps/", false });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in darkzone/maps/", false });
     g_ui.setItems(std::move(v));
     g_ui.cursor = std::min(g_set.cursorMaps, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
@@ -599,7 +589,7 @@ static void buildMaps() {
 static void buildPeds() {
     std::vector<Item> v;
     for (auto& e : g_scan.peds) v.push_back({ e.name, e.model, true });
-    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/peds/", false });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in darkzone/peds/", false });
     g_ui.setItems(std::move(v));
     g_ui.cursor = std::min(g_set.cursorPeds, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
@@ -610,22 +600,13 @@ static void buildPeds() {
 static void buildAnims() {
     std::vector<Item> v;
     for (auto& e : g_scan.anims) v.push_back({ e.name, "play", true });
-    if (v.empty()) v.push_back({ "(empty)", "drop mods in /data/DARKZONE/anims/", false });
+    if (v.empty()) v.push_back({ "(empty)", "drop mods in darkzone/anims/", false });
     g_ui.setItems(std::move(v));
     g_ui.cursor = std::min(g_set.cursorAnims, (int)g_ui.items.size() - 1);
     if (g_ui.cursor < 0) g_ui.cursor = 0;
     g_ui.subtitle = "ANIMATIONS";
     g_ui.count = "1 / " + i2s((int)g_ui.items.size());
     g_screen = Screen::Anims;
-}
-static void rememberCursor() {
-    switch (g_screen) {
-        case Screen::Root:     g_set.cursorRoot     = g_ui.cursor; break;
-        case Screen::Vehicles: g_set.cursorVehicles = g_ui.cursor; break;
-        case Screen::Maps:     g_set.cursorMaps     = g_ui.cursor; break;
-        case Screen::Peds:     g_set.cursorPeds     = g_ui.cursor; break;
-        case Screen::Anims:    g_set.cursorAnims    = g_ui.cursor; break;
-    }
 }
 static void doRescan(bool announce) {
     g_scan.scanAll(g_root);
@@ -641,8 +622,8 @@ static void doRescan(bool announce) {
 static void tick() {
     g_ui.draw();
     if (!g_ui.open) return;
-    if (g_pad.pressed(BTN_UP)   && g_ui.cursor > 0) { --g_ui.cursor; rememberCursor(); }
-    if (g_pad.pressed(BTN_DOWN) && g_ui.cursor + 1 < (int)g_ui.items.size()) { ++g_ui.cursor; rememberCursor(); }
+    if (g_pad.pressed(BTN_UP)   && g_ui.cursor > 0) --g_ui.cursor;
+    if (g_pad.pressed(BTN_DOWN) && g_ui.cursor + 1 < (int)g_ui.items.size()) ++g_ui.cursor;
     if (g_pad.pressed(BTN_CROSS)) {
         auto sel = g_ui.items[g_ui.cursor];
         if (!sel.enabled) return;
@@ -716,77 +697,114 @@ static void* worker(void*) {
     }
     return nullptr;
 }
+
 extern "C" int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
-    dz_toast("DARK ZONE", "v1.0 | GTA V 1.53-1.57 | US+EU");
+    dz_log("=== module_start ===");
+    dz_toast("DARK ZONE", "Loaded - Press X + O");
+    dz_log("notification sent");
+
     g_set.root = g_root;
     g_set.load();
     g_font_id = g_set.font_id;
+
     doRescan(true);
-    g_pad.open();
+    dz_log("scan done");
+
+    if (!g_pad.open()) {
+        dz_log("pad open FAILED");
+        dz_toast("DARK ZONE", "Pad open failed");
+    } else {
+        dz_log("pad opened");
+    }
+
     g_running.store(true);
-    pthread_create(&g_thread, nullptr, worker, nullptr);
+    int rc = pthread_create(&g_thread, nullptr, worker, nullptr);
+    if (rc != 0) {
+        dz_log("pthread_create FAILED");
+        dz_toast("DARK ZONE", "Thread failed - notification only");
+    } else {
+        dz_log("worker started");
+    }
     return 0;
 }
+
 extern "C" int module_stop(size_t args, const void* argp) {
     (void)args; (void)argp;
+    dz_log("=== module_stop ===");
     g_set.save();
     g_running.store(false);
     g_pad.close();
     Sys::clearSpawned();
     return 0;
 }
-
-extern "C" int main(int argc, char** argv) {
-    (void)argc; (void)argv;
-    return 0;
-}
 ''')
 
-(ROOT / "Makefile").write_text(r'''TARGET           := darkzone
-OO_PS4_TOOLCHAIN := /opt/orbis
-SRCS := src/main.cpp src/ui.cpp src/scanner.cpp src/settings.cpp src/systems.cpp src/gta_native.cpp
-OBJS := $(SRCS:.cpp=.o)
-INCLUDES := -I$(OO_PS4_TOOLCHAIN)/include -I$(OO_PS4_TOOLCHAIN)/include/c++/v1 -Isrc
-CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
+(ROOT / "Makefile").write_text(r'''TARGET     := darkzone
+BUILD      := build
+OBJ_DIR    := $(BUILD)/obj
+OUT_ELF    := $(BUILD)/$(TARGET).elf
+OUT_OELF   := $(BUILD)/$(TARGET).oelf
+OUT_PRX    := $(BUILD)/$(TARGET).prx
+
+TOOLCHAIN  := /opt/orbis
+SDK_LIBS   := /opt/sdk_libs
+
+SRCS := $(wildcard src/*.cpp)
+OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(SRCS))
+
+CXXFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-            -isysroot $(OO_PS4_TOOLCHAIN) $(INCLUDES) \
-            -include src/compat.h
-LDFLAGS  := -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x --eh-frame-hdr \
-            -L$(OO_PS4_TOOLCHAIN)/lib \
-            $(OO_PS4_TOOLCHAIN)/lib/crt1.o \
-            $(OO_PS4_TOOLCHAIN)/lib/libc++.a \
-            $(OO_PS4_TOOLCHAIN)/lib/libc++abi.a \
-            -lc -lpthread -lSceLibcInternal -lkernel -lScePad
-all: $(TARGET).sprx
-%.o: %.cpp
-	clang++ $(CFLAGS) -c $< -o $@
-$(TARGET).elf: $(OBJS)
+            -isysroot $(TOOLCHAIN) \
+            -I$(TOOLCHAIN)/include -I$(TOOLCHAIN)/include/c++/v1 \
+            -Isrc -include src/compat.h
+
+LDFLAGS  := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
+            -L$(TOOLCHAIN)/lib -L$(SDK_LIBS) \
+            $(SDK_LIBS)/crtprx.o \
+            $(TOOLCHAIN)/lib/libc++.a \
+            $(TOOLCHAIN)/lib/libc++abi.a \
+            -lc -lkernel -lSceLibcInternal -lScePad -lpthread
+
+HOOK := $(wildcard $(SDK_LIBS)/libGoldHEN_Hook.a)
+ifneq ($(HOOK),)
+    LDFLAGS += $(HOOK)
+endif
+
+all: $(OUT_PRX)
+
+$(OBJ_DIR)/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	clang++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT_ELF): $(OBJS)
+	@mkdir -p $(dir $@)
 	ld.lld $(OBJS) -o $@ $(LDFLAGS)
-$(TARGET).oelf: $(TARGET).elf
-	$(OO_PS4_TOOLCHAIN)/bin/linux/create-fself -in=$< -out=$@ --eboot "$(TARGET).sprx" --paid 0x3800000000000011
-$(TARGET).sprx: $(TARGET).oelf
-	mv $< $@
+
+$(OUT_PRX): $(OUT_ELF)
+	$(TOOLCHAIN)/bin/linux/create-fself -in=$(OUT_ELF) -out=$(OUT_OELF) --lib=$(OUT_PRX) --paid 0x3800000000000011
+
 clean:
-	rm -f $(OBJS) $(TARGET).elf $(TARGET).oelf $(TARGET).sprx
+	rm -rf $(BUILD)
 ''')
 print("OK -> /app/dz")
 PYEOF
 
-RUN cd /app/dz && make -j 2>&1 | tee /tmp/build.log; test -f /app/dz/darkzone.sprx
+# ─── BUILD ───────────────────────────────────────────────────
+RUN cd /app/dz && make -j 2>&1 | tee /tmp/build.log; ls -la /app/dz/build/
 
+# ─── PACKAGE: sprx + folder side by side (NO plugins.ini) ────
 RUN set -eux; \
-    STAGE=/app/stage/DARKZONE; \
-    mkdir -p $STAGE/vehicles $STAGE/maps $STAGE/peds $STAGE/anims $STAGE/settings; \
-    cp /app/dz/darkzone.sprx $STAGE/; \
+    mkdir -p /app/out/darkzone/vehicles /app/out/darkzone/maps /app/out/darkzone/peds /app/out/darkzone/anims /app/out/darkzone/settings; \
+    cp /app/dz/build/darkzone.prx /app/out/darkzone.sprx; \
     \
     for v in "adder:Adder:super" "zentorno:Zentorno:super" "t20:T20:super" \
              "osiris:Osiris:super" "entityxf:Entity XF:super" "cheetah:Cheetah:super" \
              "sultan:Sultan:sports" "kuruma:Kuruma:sports" "elegy2:Elegy RH8:sports" \
              "comet2:Comet:sports" "banshee:Banshee:sports" "infernus:Infernus:super"; do \
         IFS=: read -r model name cat <<< "$v"; \
-        mkdir -p $STAGE/vehicles/$model; \
-        printf "name=%s\nmodel=%s\ncategory=%s\n" "$name" "$model" "$cat" > $STAGE/vehicles/$model/mod.txt; \
+        mkdir -p /app/out/darkzone/vehicles/$model; \
+        printf "name=%s\nmodel=%s\ncategory=%s\n" "$name" "$model" "$cat" > /app/out/darkzone/vehicles/$model/mod.txt; \
     done; \
     \
     for m in "airport:Airport:-1034.6:-2733.6:13.9" \
@@ -797,34 +815,31 @@ RUN set -eux; \
              "paleto:Paleto Bay:-137:6366:31" \
              "vespucci:Vespucci Beach:-1370:-1250:4"; do \
         IFS=: read -r dir name x y z <<< "$m"; \
-        mkdir -p $STAGE/maps/$dir; \
-        printf "name=%s\nx=%s\ny=%s\nz=%s\nh=0\n" "$name" "$x" "$y" "$z" > $STAGE/maps/$dir/mod.txt; \
+        mkdir -p /app/out/darkzone/maps/$dir; \
+        printf "name=%s\nx=%s\ny=%s\nz=%s\nh=0\n" "$name" "$x" "$y" "$z" > /app/out/darkzone/maps/$dir/mod.txt; \
     done; \
     \
-    mkdir -p $STAGE/maps/almatar; \
-    printf 'name=المطار الدولي\nx=-1034.6\ny=-2733.6\nz=13.9\nh=0\n' > $STAGE/maps/almatar/mod.txt; \
+    mkdir -p /app/out/darkzone/maps/almatar; \
+    printf 'name=المطار الدولي\nx=-1034.6\ny=-2733.6\nz=13.9\nh=0\n' > /app/out/darkzone/maps/almatar/mod.txt; \
     \
     for p in "michael:Michael:player_zero" "franklin:Franklin:player_one" "trevor:Trevor:player_two" \
              "cop:Cop:s_m_y_cop_01" "swat:SWAT:s_m_y_swat_01"; do \
         IFS=: read -r dir name model <<< "$p"; \
-        mkdir -p $STAGE/peds/$dir; \
-        printf "name=%s\nmodel=%s\n" "$name" "$model" > $STAGE/peds/$dir/mod.txt; \
+        mkdir -p /app/out/darkzone/peds/$dir; \
+        printf "name=%s\nmodel=%s\n" "$name" "$model" > /app/out/darkzone/peds/$dir/mod.txt; \
     done; \
     \
-    mkdir -p $STAGE/anims/thriller; \
-    printf 'name=Thriller\ndict=mini@strip_club@private_dance@part1\nclip=priv_dance_p1\n' > $STAGE/anims/thriller/mod.txt; \
-    mkdir -p $STAGE/anims/clap; \
-    printf 'name=Clap\ndict=amb@world_human_cheering@male_a\nclip=base\n' > $STAGE/anims/clap/mod.txt; \
+    mkdir -p /app/out/darkzone/anims/thriller; \
+    printf 'name=Thriller\ndict=mini@strip_club@private_dance@part1\nclip=priv_dance_p1\n' > /app/out/darkzone/anims/thriller/mod.txt; \
+    mkdir -p /app/out/darkzone/anims/clap; \
+    printf 'name=Clap\ndict=amb@world_human_cheering@male_a\nclip=base\n' > /app/out/darkzone/anims/clap/mod.txt; \
     \
-    printf '# DARK ZONE settings\nfont=4\ncursorRoot=0\ncursorVehicles=0\ncursorMaps=0\ncursorPeds=0\ncursorAnims=0\n' > $STAGE/settings/config.txt; \
+    printf '# DARK ZONE settings\nfont=4\ncursorRoot=0\ncursorVehicles=0\ncursorMaps=0\ncursorPeds=0\ncursorAnims=0\n' > /app/out/darkzone/settings/config.txt; \
     \
-    printf '# DARK ZONE — GTA V PS4\n# Supports: 1.53 -> 1.57 (focus 1.56)\n# Regions: US (CUSA00419) + EU/UK (CUSA00411)\n\n[CUSA00419]\n/data/GoldHEN/plugins/darkzone.sprx=true\n\n[CUSA00411]\n/data/GoldHEN/plugins/darkzone.sprx=true\n' > /app/stage/plugins.ini; \
-    \
-    printf 'DARK ZONE v1.0 — GTA V PS4 Mod Menu\n\nSUPPORTED\n=========\n  GTA V 1.53 -> 1.57 (focus 1.56)\n  Regions: US (CUSA00419) + EU/UK (CUSA00411)\n\nINSTALL\n=======\n1. FTP DARKZONE/ folder -> /data/DARKZONE/\n2. darkzone.sprx -> /data/GoldHEN/plugins/darkzone.sprx\n3. plugins.ini -> /data/GoldHEN/plugins.ini\n4. Reboot PS4 (full)\n5. Launch GTA V\n6. Notification: "DARK ZONE v1.0"\n7. Press X + O\n\nMENU\n====\n  VEHICLES   /data/DARKZONE/vehicles/<name>/mod.txt\n  MAPS       /data/DARKZONE/maps/<name>/mod.txt\n  PEDS       /data/DARKZONE/peds/<name>/mod.txt\n  ANIMATIONS /data/DARKZONE/anims/<name>/mod.txt\n  RELOAD     rescan now\n\nARABIC\n======\nPut UTF-8 Arabic in name= fields. If it shows boxes,\ntry font=7 or font=8 in settings/config.txt.\n\nCONTROLS\n========\n  X + O   open / close\n  UP/DOWN navigate\n  X       activate\n  O       back\n\nNO ORBX NEEDED\n' > $STAGE/README.txt; \
-    \
-    cd /app/stage && zip -r /app/DARKZONE.zip *; \
-    ls -la /app/DARKZONE.zip
+    cd /app/out && zip -r /app/DARKZONE.zip darkzone.sprx darkzone; \
+    ls -la /app/DARKZONE.zip; echo "---"; find /app/out -maxdepth 3 -type f | sort
 
+# ─── SERVER ──────────────────────────────────────────────────
 RUN cat > /app/server.py << 'PYEOF'
 import http.server, socketserver, os, sys
 PORT = int(os.environ.get("PORT", "8080"))
@@ -840,23 +855,13 @@ a.dl { display:inline-block; padding:12px 24px; background:#3a90ff; color:#000;
 pre { background:#111; padding:12px; border-radius:6px; color:#c8c8c8; overflow:auto; }
 small { color:#888; }
 </style></head><body>
-<h1>DARK ZONE v1.0</h1>
+<h1>DARK ZONE</h1>
 <p>GTA V PS4 — 1.53 → 1.57 (focus 1.56) &nbsp;|&nbsp; US + EU</p>
 <a class="dl" href="/dl">⬇ DARKZONE.zip</a>
-<h3>Install</h3>
-<pre>1. Unzip
-2. DARKZONE/  →  /data/DARKZONE/
-3. darkzone.sprx  →  /data/GoldHEN/plugins/darkzone.sprx
-4. plugins.ini  →  /data/GoldHEN/plugins.ini
-5. Reboot PS4, launch GTA V
-6. Press X + O</pre>
-<h3>Menu</h3>
-<pre>VEHICLES   /data/DARKZONE/vehicles/&lt;name&gt;/mod.txt
-MAPS       /data/DARKZONE/maps/&lt;name&gt;/mod.txt
-PEDS       /data/DARKZONE/peds/&lt;name&gt;/mod.txt
-ANIMATIONS /data/DARKZONE/anims/&lt;name&gt;/mod.txt
-RELOAD     rescan folder</pre>
-<p><small>No Orbx needed &nbsp;|&nbsp; Auto-scan every 5 min &nbsp;|&nbsp; Arabic supported</small></p>
+<h3>Contents</h3>
+<pre>darkzone.sprx   — plugin
+darkzone/       — data folder (vehicles, maps, peds, anims, settings)</pre>
+<p><small>No Orbx needed &nbsp;|&nbsp; Arabic supported</small></p>
 </body></html>"""
 
 class H(http.server.BaseHTTPRequestHandler):
