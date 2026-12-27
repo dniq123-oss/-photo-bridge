@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     clang lld make git wget ca-certificates python3 zip \
     && rm -rf /var/lib/apt/lists/*
 
-# OpenOrbis
+# ─── OpenOrbis Toolchain ───────────────────────────────────────
 RUN set -eux; \
     wget -q -O /tmp/orbis.tar.gz \
       https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz; \
@@ -16,32 +16,30 @@ RUN set -eux; \
     chmod +x /opt/orbis/bin/linux/* 2>/dev/null || true; \
     rm -rf /tmp/x /tmp/orbis.tar.gz
 
-# GoldHEN Plugins SDK — find/build CRT and hook lib
+# ─── GoldHEN Plugins SDK + build crtprx.o ─────────────────────
 RUN set -eux; \
-    git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK /opt/GoldHEN_SDK 2>&1 || true; \
-    echo "=== SDK top-level ==="; ls -la /opt/GoldHEN_SDK/ || true; \
-    echo "=== searching for crtprx ==="; find /opt/GoldHEN_SDK /opt/orbis -name '*crt*.o' 2>/dev/null | sort | head -20 || true; \
-    echo "=== searching for hook libs ==="; find /opt/GoldHEN_SDK /opt/orbis -name '*Hook*.a' -o -name '*GoldHEN*.a' 2>/dev/null | sort | head -20 || true; \
+    git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK /opt/GoldHEN_SDK; \
     mkdir -p /opt/sdk_libs; \
-    CRTPRX=$(find /opt/GoldHEN_SDK /opt/orbis -name 'crtprx.o' 2>/dev/null | head -1); \
-    if [ -z "$CRTPRX" ]; then \
-        echo "=== no crtprx.o found — trying to build SDK ==="; \
-        cd /opt/GoldHEN_SDK && (make 2>&1 | tail -30 || true); \
-        CRTPRX=$(find /opt/GoldHEN_SDK /opt/orbis -name 'crtprx.o' 2>/dev/null | head -1); \
+    CRT_C=$(find /opt/GoldHEN_SDK -name 'crtprx.c' | head -1); \
+    echo "CRT_C=$CRT_C"; \
+    if [ -n "$CRT_C" ]; then \
+        clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c11 \
+              -isysroot /opt/orbis \
+              -I/opt/orbis/include -I/opt/orbis/include/c++/v1 \
+              -I/opt/GoldHEN_SDK/include \
+              -c "$CRT_C" -o /opt/sdk_libs/crtprx.o; \
+    else \
+        CRT_O=$(find /opt/GoldHEN_SDK /opt/orbis -name 'crtprx.o' | head -1); \
+        echo "CRT_O=$CRT_O"; \
+        cp "$CRT_O" /opt/sdk_libs/crtprx.o; \
     fi; \
-    echo "CRTPRX=$CRTPRX"; \
-    if [ -z "$CRTPRX" ]; then echo "FATAL: no crtprx.o"; exit 1; fi; \
-    cp "$CRTPRX" /opt/sdk_libs/crtprx.o; \
-    HOOK=$(find /opt/GoldHEN_SDK -name 'libGoldHEN_Hook.a' 2>/dev/null | head -1); \
-    echo "HOOK=$HOOK"; \
-    if [ -n "$HOOK" ]; then cp "$HOOK" /opt/sdk_libs/; fi; \
-    ls -la /opt/sdk_libs/
+    ls -la /opt/sdk_libs/crtprx.o
 
 ENV OO_PS4_TOOLCHAIN=/opt/orbis
 ENV GOLDHEN_SDK=/opt/GoldHEN_SDK
 WORKDIR /app
 
-# ─── SOURCES ─────────────────────────────────────────────────
+# ─── SOURCES ───────────────────────────────────────────────────
 RUN python3 - << 'PYEOF'
 import pathlib
 ROOT = pathlib.Path("/app/dz"); SRC = ROOT / "src"
@@ -766,11 +764,6 @@ LDFLAGS  := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
             $(TOOLCHAIN)/lib/libc++abi.a \
             -lc -lkernel -lSceLibcInternal -lScePad -lpthread
 
-HOOK := $(wildcard $(SDK_LIBS)/libGoldHEN_Hook.a)
-ifneq ($(HOOK),)
-    LDFLAGS += $(HOOK)
-endif
-
 all: $(OUT_PRX)
 
 $(OBJ_DIR)/%.o: src/%.cpp
@@ -790,7 +783,7 @@ clean:
 print("OK -> /app/dz")
 PYEOF
 
-# ─── BUILD ───────────────────────────────────────────────────
+# ─── BUILD ────────────────────────────────────────────────────
 RUN cd /app/dz && make -j 2>&1 | tee /tmp/build.log; ls -la /app/dz/build/
 
 # ─── PACKAGE: sprx + folder side by side (NO plugins.ini) ────
@@ -837,9 +830,9 @@ RUN set -eux; \
     printf '# DARK ZONE settings\nfont=4\ncursorRoot=0\ncursorVehicles=0\ncursorMaps=0\ncursorPeds=0\ncursorAnims=0\n' > /app/out/darkzone/settings/config.txt; \
     \
     cd /app/out && zip -r /app/DARKZONE.zip darkzone.sprx darkzone; \
-    ls -la /app/DARKZONE.zip; echo "---"; find /app/out -maxdepth 3 -type f | sort
+    ls -la /app/DARKZONE.zip
 
-# ─── SERVER ──────────────────────────────────────────────────
+# ─── SERVER ───────────────────────────────────────────────────
 RUN cat > /app/server.py << 'PYEOF'
 import http.server, socketserver, os, sys
 PORT = int(os.environ.get("PORT", "8080"))
