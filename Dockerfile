@@ -73,7 +73,6 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 #include <stdio.h>
 #include <orbis/libkernel.h>
 
-// ─── notification ───
 struct OrbisNotify {
     uint32_t type;
     uint32_t reqId;
@@ -95,95 +94,84 @@ static void logMsg(const char* msg) {
     if (f) { fprintf(f, "%s\n", msg); fclose(f); }
 }
 
-// ─── module info structures (generous size, safe) ───
-struct ModuleInfoBuf {
-    uint8_t raw[4096];
-};
-
-// Kernel syscalls
-extern "C" int sceKernelGetModuleList(uint32_t* handles, uint32_t count, uint32_t* out_count);
-extern "C" int sceKernelGetModuleInfo(uint32_t handle, void* info);
-
-// ─── main logic ───
 static void diagnoseModules() {
     logMsg("=== diagnoseModules ===");
     
-    uint32_t handles[256];
+    OrbisKernelModule handles[256];
     memset(handles, 0, sizeof(handles));
-    uint32_t actual_count = 0;
+    size_t actual_count = 0;
     
-    int ret = sceKernelGetModuleList(handles, 256, &actual_count);
+    int32_t ret = sceKernelGetModuleList(handles, 256, &actual_count);
     
     char buf[256];
-    snprintf(buf, sizeof(buf), "sceKernelGetModuleList: ret=%d count=%u", ret, actual_count);
+    snprintf(buf, sizeof(buf), "sceKernelGetModuleList: ret=%d count=%zu", ret, actual_count);
     logMsg(buf);
     
-    if (ret != 0) {
-        logMsg("GetModuleList failed, can't continue");
+    if (ret < 0 || actual_count == 0 || actual_count > 256) {
+        logMsg("can't continue - bad module list");
         return;
     }
     
-    if (actual_count == 0 || actual_count > 256) {
-        logMsg("unexpected count");
-        return;
-    }
-    
-    for (uint32_t i = 0; i < actual_count; i++) {
-        ModuleInfoBuf info;
+    for (size_t i = 0; i < actual_count; i++) {
+        OrbisKernelModuleInfo info;
         memset(&info, 0, sizeof(info));
+        info.st_size = sizeof(info);
         
-        // Set size field (some SDKs need this set before call)
-        *(uint32_t*)&info.raw[0] = sizeof(info);
+        int32_t r = sceKernelGetModuleInfo(handles[i], &info);
         
-        int r = sceKernelGetModuleInfo(handles[i], &info);
-        
-        if (r != 0) {
-            snprintf(buf, sizeof(buf), "handle %u: getInfo ret=%d", handles[i], r);
+        if (r < 0) {
+            snprintf(buf, sizeof(buf), "handle 0x%08x: getInfo ret=%d", 
+                     (uint32_t)handles[i], r);
             logMsg(buf);
             continue;
         }
         
-        // Scan for "eboot" string in first 512 bytes
+        const uint8_t* raw = (const uint8_t*)&info;
         int eboot_offset = -1;
-        for (int off = 0; off < 512; off++) {
-            if (memcmp(&info.raw[off], "eboot", 5) == 0) {
-                eboot_offset = off;
+        for (size_t off = 0; off < sizeof(info) - 5; off++) {
+            if (memcmp(raw + off, "eboot", 5) == 0) {
+                eboot_offset = (int)off;
                 break;
             }
         }
         
-        if (eboot_offset >= 0) {
-            char* name = (char*)&info.raw[eboot_offset];
-            snprintf(buf, sizeof(buf), "*** FOUND eboot: handle=0x%x, name_offset=%d, name=%.64s",
-                     handles[i], eboot_offset, name);
+        int gta_offset = -1;
+        for (size_t off = 0; off < sizeof(info) - 4; off++) {
+            if (memcmp(raw + off, "GTA", 3) == 0) {
+                gta_offset = (int)off;
+                break;
+            }
+        }
+        
+        if (eboot_offset >= 0 || gta_offset >= 0) {
+            char* name = (char*)raw + (eboot_offset >= 0 ? eboot_offset : gta_offset);
+            snprintf(buf, sizeof(buf), 
+                     "*** FOUND: handle=0x%08x, name=%.64s", 
+                     (uint32_t)handles[i], name);
             logMsg(buf);
             
-            // Dump raw bytes around "eboot" for analysis
-            logMsg("--- 96 bytes before eboot ---");
-            int start = eboot_offset - 96;
-            if (start < 0) start = 0;
-            for (int i = start; i < eboot_offset + 64; i += 16) {
+            logMsg("--- module info (first 512 bytes) ---");
+            for (size_t i2 = 0; i2 < sizeof(info) && i2 < 512; i2 += 16) {
                 char hexline[128] = {0};
-                for (int j = 0; j < 16 && (i+j) < (int)sizeof(info.raw); j++) {
+                for (size_t j = 0; j < 16 && (i2+j) < sizeof(info); j++) {
                     char hex[4];
-                    snprintf(hex, sizeof(hex), "%02x ", info.raw[i+j]);
+                    snprintf(hex, sizeof(hex), "%02x ", raw[i2+j]);
                     strncat(hexline, hex, sizeof(hexline) - strlen(hexline) - 1);
                 }
-                snprintf(buf, sizeof(buf), "off %04x: %s", i, hexline);
+                snprintf(buf, sizeof(buf), "off %04zx: %s", i2, hexline);
                 logMsg(buf);
             }
             
-            // Try to identify base address
-            // Common: 8 bytes before name = base ptr, or at offset 16 or 24
-            // We'll log candidate 8-byte values from the buffer
-            logMsg("--- candidate base pointers ---");
-            for (int off = 0; off < eboot_offset && off < 128; off += 8) {
-                uint64_t val = *(uint64_t*)&info.raw[off];
-                snprintf(buf, sizeof(buf), "off %02x: 0x%016llx", off, (unsigned long long)val);
-                logMsg(buf);
+            logMsg("--- candidate 8-byte values ---");
+            for (size_t off = 0; off + 8 <= sizeof(info) && off < 256; off += 8) {
+                uint64_t val = *(uint64_t*)(raw + off);
+                if (val != 0 && val >= 0x400000 && val < 0x100000000) {
+                    snprintf(buf, sizeof(buf), "off %02zx: 0x%016llx", off, 
+                             (unsigned long long)val);
+                    logMsg(buf);
+                }
             }
             
-            // If this is our eboot, also log some info to confirm
             notify("eboot found - see log");
             return;
         }
