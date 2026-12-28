@@ -70,23 +70,113 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 
 (SRC / "main.cpp").write_text(r'''#include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 #include <orbis/libkernel.h>
 
 #define ALIGN16 __attribute__((force_align_arg_pointer))
 
+static void notify(const char* msg) {
+    OrbisNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    strncpy(req.message, msg, sizeof(req.message) - 1);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+static void logMsg(const char* msg) {
+    FILE* f = fopen("/data/darkzone.log", "a");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+}
+
+static void diagnoseModules() {
+    logMsg("=== diagnoseModules ===");
+
+    OrbisKernelModule handles[256];
+    memset(handles, 0, sizeof(handles));
+    size_t actual_count = 0;
+
+    int32_t ret = sceKernelGetModuleList(handles, 256, &actual_count);
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), "GetModuleList: ret=%d count=%zu", ret, actual_count);
+    logMsg(buf);
+
+    if (ret < 0 || actual_count == 0 || actual_count > 256) {
+        logMsg("bad module list - abort");
+        return;
+    }
+
+    for (size_t i = 0; i < actual_count; i++) {
+        OrbisKernelModuleInfo info;
+        memset(&info, 0, sizeof(info));
+
+        int32_t r = sceKernelGetModuleInfo(handles[i], &info);
+        if (r < 0) continue;
+
+        const uint8_t* raw = (const uint8_t*)&info;
+        int name_off = -1;
+        for (size_t off = 0; off < sizeof(info) - 5; off++) {
+            if (memcmp(raw + off, "eboot", 5) == 0) { name_off = (int)off; break; }
+        }
+        if (name_off < 0) {
+            for (size_t off = 0; off < sizeof(info) - 4; off++) {
+                if (memcmp(raw + off, "GTA", 3) == 0) { name_off = (int)off; break; }
+            }
+        }
+
+        if (name_off >= 0) {
+            char* name = (char*)raw + name_off;
+            snprintf(buf, sizeof(buf), "FOUND handle=0x%08x name=%.64s",
+                     (uint32_t)handles[i], name);
+            logMsg(buf);
+
+            logMsg("--- module info hex (first 256 bytes) ---");
+            for (size_t i2 = 0; i2 < 256 && i2 < sizeof(info); i2 += 16) {
+                char hexline[96] = {0};
+                for (size_t j = 0; j < 16 && (i2+j) < sizeof(info); j++) {
+                    char hex[4];
+                    snprintf(hex, sizeof(hex), "%02x ", raw[i2+j]);
+                    strncat(hexline, hex, sizeof(hexline) - strlen(hexline) - 1);
+                }
+                snprintf(buf, sizeof(buf), "off %04zx: %s", i2, hexline);
+                logMsg(buf);
+            }
+
+            logMsg("--- candidate 8-byte pointers ---");
+            for (size_t off = 0; off + 8 <= sizeof(info) && off < 256; off += 8) {
+                uint64_t val = *(uint64_t*)(raw + off);
+                if (val >= 0x400000 && val < 0x100000000) {
+                    snprintf(buf, sizeof(buf), "off %02zx: 0x%016llx", off,
+                             (unsigned long long)val);
+                    logMsg(buf);
+                }
+            }
+
+            notify("eboot found - see log");
+            return;
+        }
+    }
+    logMsg("no eboot found");
+    notify("no eboot found");
+}
+
 extern "C" ALIGN16 int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
 
-    OrbisNotificationRequest req;
-    memset(&req, 0, sizeof(req));
-    strncpy(req.message, "DARK ZONE Loaded", sizeof(req.message) - 1);
-    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+    logMsg("=== module_start ===");
+    notify("DARK ZONE Loaded v2");
 
+    diagnoseModules();
+
+    logMsg("=== module_start end ===");
     return 0;
 }
 
 extern "C" ALIGN16 int module_stop(size_t args, const void* argp) {
     (void)args; (void)argp;
+    logMsg("=== module_stop ===");
     return 0;
 }
 ''')
