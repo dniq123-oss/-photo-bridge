@@ -69,42 +69,132 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 ''')
 
 (SRC / "main.cpp").write_text(r'''#include <stdint.h>
-#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
+#include <sys/mman.h>
 #include <orbis/libkernel.h>
 
 #define ALIGN16 __attribute__((force_align_arg_pointer))
 
-static char g_log[32768];
-static size_t g_loglen = 0;
+// ═══════════════════════════════════════════════════
+//   Native Context + Invoker
+// ═══════════════════════════════════════════════════
 
-static void logMsg(const char* msg) {
-    size_t len = strlen(msg);
-    if (g_loglen + len + 2 < sizeof(g_log)) {
-        memcpy(g_log + g_loglen, msg, len);
-        g_loglen += len;
-        g_log[g_loglen++] = '\n';
-        g_log[g_loglen] = 0;
-    }
+struct NativeContext {
+    void*     m_pReturn;
+    uint32_t  m_nArgCount;
+    uint32_t  m_nDataCount;
+    void*     m_pArgs;
+    uint8_t   m_vectorSpace[0x80];
+};
+
+typedef void (*NativeHandler)(NativeContext*);
+
+static uint64_t g_base = 0;
+
+static inline uint64_t toArg(uint64_t v) { return v; }
+static inline uint64_t toArg(int v)      { return (uint64_t)(int64_t)v; }
+static inline uint64_t toArg(bool v)     { return (uint64_t)(v ? 1 : 0); }
+static inline uint64_t toArg(const char* v) { return (uint64_t)v; }
+static inline uint64_t toArg(float v) {
+    uint32_t u; memcpy(&u, &v, 4); return (uint64_t)u;
 }
 
-static void logFmt(const char* fmt, ...) {
-    char buf[256];
-    va_list a;
-    va_start(a, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, a);
-    va_end(a);
-    logMsg(buf);
+static void fillArgs(uint64_t* buf, int idx) { (void)buf; (void)idx; }
+template<typename T, typename... Rest>
+static void fillArgs(uint64_t* buf, int idx, T first, Rest... rest) {
+    buf[idx] = toArg(first);
+    fillArgs(buf, idx + 1, rest...);
 }
 
-static void flushLog() {
-    FILE* f = fopen("/data/darkzone.log", "w");
-    if (f) {
-        fwrite(g_log, 1, g_loglen, f);
-        fclose(f);
-    }
+template<typename R, typename... Args>
+static R callR(uint64_t offset, Args... args) {
+    R result{};
+    uint64_t buf[sizeof...(Args) ? sizeof...(Args) : 1];
+    fillArgs(buf, 0, args...);
+    NativeContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.m_pReturn = &result;
+    ctx.m_nArgCount = (uint32_t)sizeof...(Args);
+    ctx.m_nDataCount = 0;
+    ctx.m_pArgs = buf;
+    ((NativeHandler)(g_base + offset))(&ctx);
+    return result;
 }
+
+template<typename... Args>
+static void callV(uint64_t offset, Args... args) {
+    uint64_t buf[sizeof...(Args) ? sizeof...(Args) : 1];
+    fillArgs(buf, 0, args...);
+    NativeContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.m_pReturn = nullptr;
+    ctx.m_nArgCount = (uint32_t)sizeof...(Args);
+    ctx.m_nDataCount = 0;
+    ctx.m_pArgs = buf;
+    ((NativeHandler)(g_base + offset))(&ctx);
+}
+
+struct Vec3 { float x, y, z; };
+
+template<typename... Args>
+static Vec3 callVec3(uint64_t offset, Args... args) {
+    Vec3 result{0, 0, 0};
+    uint64_t buf[sizeof...(Args) ? sizeof...(Args) : 1];
+    fillArgs(buf, 0, args...);
+    NativeContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.m_pReturn = &result;
+    ctx.m_nArgCount = (uint32_t)sizeof...(Args);
+    ctx.m_nDataCount = 0;
+    ctx.m_pArgs = buf;
+    ((NativeHandler)(g_base + offset))(&ctx);
+    return result;
+}
+
+// ═══════════════════════════════════════════════════
+//   Offsets — CUSA00419 1.56 (from Velora compat_*.lua)
+// ═══════════════════════════════════════════════════
+
+namespace OFF {
+    // PLAYER
+    constexpr uint64_t PLAYER_ID              = 0xAA63C0;
+    constexpr uint64_t PLAYER_PED_ID          = 0xAA6400;
+    constexpr uint64_t GET_PLAYER_PED         = 0xAA4720;
+
+    // CAM
+    constexpr uint64_t CREATE_CAM             = 0x98EE90;
+    constexpr uint64_t DESTROY_CAM            = 0x98F270;
+    constexpr uint64_t SET_CAM_ACTIVE         = 0x98F350;
+    constexpr uint64_t SET_CAM_COORD          = 0x98F8D0;
+    constexpr uint64_t SET_CAM_ROT            = 0x98F970;
+    constexpr uint64_t SET_CAM_FOV            = 0x98F990;
+    constexpr uint64_t RENDER_SCRIPT_CAMS     = 0x98ED60;
+    constexpr uint64_t GET_GAMEPLAY_CAM_COORD = 0x991CB0;
+    constexpr uint64_t GET_GAMEPLAY_CAM_ROT   = 0x991CF0;
+
+    // GRAPHICS
+    constexpr uint64_t DRAW_RECT              = 0x9C9180;
+
+    // HUD
+    constexpr uint64_t SET_TEXT_FONT          = 0x9DDE00;
+    constexpr uint64_t SET_TEXT_SCALE         = 0x9DDCE0;
+    constexpr uint64_t SET_TEXT_COLOUR        = 0x9DDD00;
+    constexpr uint64_t SET_TEXT_CENTRE        = 0x9DDD40;
+    constexpr uint64_t BEGIN_TEXT_CMD         = 0x9DCAF0;
+    constexpr uint64_t ADD_TEXT_COMP          = 0x9DCD50;
+    constexpr uint64_t END_TEXT_CMD           = 0x9DCB20;
+
+    // PAD
+    constexpr uint64_t IS_DISABLED_CTRL_PRESSED  = 0xA66200;
+    constexpr uint64_t IS_DISABLED_CTRL_JPRESSED = 0xA66340;
+    constexpr uint64_t GET_DISABLED_CTRL_NORMAL  = 0xA66480;
+}
+
+// ═══════════════════════════════════════════════════
+//   Notify
+// ═══════════════════════════════════════════════════
 
 static void notify(const char* msg) {
     OrbisNotificationRequest req;
@@ -113,116 +203,208 @@ static void notify(const char* msg) {
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
-static char g_eboot_hint[64] = {0};
+// ═══════════════════════════════════════════════════
+//   Find eboot.bin base
+// ═══════════════════════════════════════════════════
 
-static void scanModules() {
-    logFmt("=== scanModules ===");
-    logFmt("sizeof(KernelModule)=%zu sizeof(ModuleInfo)=%zu",
-           sizeof(OrbisKernelModule), sizeof(OrbisKernelModuleInfo));
-
+static uint64_t findEbootBase() {
     OrbisKernelModule handles[256];
     memset(handles, 0, sizeof(handles));
     size_t count = 0;
 
     int32_t r = sceKernelGetModuleList(handles, 256, &count);
-    logFmt("GetModuleList ret=%d count=%zu", r, count);
-
-    if (r < 0 || count == 0 || count > 256) {
-        logFmt("BAD - abort");
-        return;
-    }
-
-    int ok_count = 0, fail_count = 0;
+    if (r < 0 || count == 0 || count > 256) return 0;
 
     for (size_t i = 0; i < count; i++) {
-        logFmt("--- [%zu] handle=0x%08x ---", i, (uint32_t)handles[i]);
-
         OrbisKernelModuleInfo info;
         memset(&info, 0, sizeof(info));
-        int32_t gr1 = sceKernelGetModuleInfo(handles[i], &info);
-        logFmt("  gi_nosize=%d", gr1);
-
-        if (gr1 < 0) {
-            memset(&info, 0, sizeof(info));
-            *(size_t*)&info = sizeof(info);
-            int32_t gr2 = sceKernelGetModuleInfo(handles[i], &info);
-            logFmt("  gi_size=%d", gr2);
-            if (gr2 >= 0) gr1 = gr2;
-        }
-
-        if (gr1 >= 0) ok_count++; else fail_count++;
+        if (sceKernelGetModuleInfo(handles[i], &info) < 0) continue;
 
         const uint8_t* raw = (const uint8_t*)&info;
         size_t sz = sizeof(info);
 
-        size_t off = 0;
-        while (off < sz) {
-            if (raw[off] >= 0x20 && raw[off] <= 0x7e) {
-                size_t start = off;
-                while (off < sz && raw[off] >= 0x20 && raw[off] <= 0x7e) off++;
-                size_t len = off - start;
-                if (len >= 5) {
-                    char sbuf[128];
-                    size_t cl = len < 100 ? len : 100;
-                    memcpy(sbuf, raw + start, cl);
-                    sbuf[cl] = 0;
-                    logFmt("  str@%04zx len=%zu \"%s\"", start, len, sbuf);
-
-                    if (!g_eboot_hint[0]) {
-                        if (strstr(sbuf, "eboot") || strstr(sbuf, "GTA5")) {
-                            strncpy(g_eboot_hint, sbuf, 63);
-                        }
-                    }
-                }
-            } else off++;
-        }
-
-        for (size_t i2 = 0; i2 < 128 && i2 < sz; i2 += 16) {
-            char hx[80] = {0};
-            for (size_t j = 0; j < 16 && (i2+j) < sz; j++) {
-                char h[4];
-                snprintf(h, sizeof(h), "%02x ", raw[i2+j]);
-                strncat(hx, h, sizeof(hx) - strlen(hx) - 1);
+        size_t name_off = 0;
+        bool found = false;
+        for (size_t off = 0; off + 9 < sz; off++) {
+            if (memcmp(raw + off, "eboot.bin", 9) == 0) {
+                name_off = off;
+                found = true;
+                break;
             }
-            logFmt("  %04zx: %s", i2, hx);
         }
+        if (!found) continue;
 
-        for (size_t o = 0; o + 8 <= sz && o < 128; o += 8) {
-            uint64_t v = *(uint64_t*)(raw + o);
-            if (v >= 0x10000 && v < 0x100000000) {
-                logFmt("  cand@%02zx: 0x%016lx", o, v);
+        // ابحث عن أول 8-byte pointer بعد اسم "eboot.bin"
+        for (size_t off = name_off + 12; off + 8 <= sz; off += 8) {
+            uint64_t v = *(uint64_t*)(raw + off);
+            if (v >= 0x400000 && v < 0x100000000ULL) {
+                // تحقق من ELF magic
+                if (*(uint32_t*)v == 0x464C457F) {
+                    return v;
+                }
             }
         }
     }
-
-    logFmt("=== scanModules END ===");
-    logFmt("summary: ok=%d fail=%d", ok_count, fail_count);
-
-    char sm[64];
-    snprintf(sm, sizeof(sm), "gi ok=%d fail=%d", ok_count, fail_count);
-    notify(sm);
+    return 0;
 }
+
+// ═══════════════════════════════════════════════════
+//   Free Cam
+// ═══════════════════════════════════════════════════
+
+static int    g_cam = -1;
+static Vec3   g_camPos = {0, 0, 0};
+static float  g_camYaw = 0.0f;
+static float  g_camPitch = 0.0f;
+static bool   g_menuOpen = true;
+
+static void drawRect(float x, float y, float w, float h,
+                     int r, int g, int b, int a) {
+    callV(OFF::DRAW_RECT, x, y, w, h, r, g, b, a);
+}
+
+static void drawText(const char* str, float x, float y, float scale,
+                     int r, int g, int b) {
+    callV(OFF::SET_TEXT_FONT, 4);
+    callV(OFF::SET_TEXT_SCALE, 0.0f, scale);
+    callV(OFF::SET_TEXT_COLOUR, r, g, b, 255);
+    callV(OFF::SET_TEXT_CENTRE, 0);
+    callV(OFF::BEGIN_TEXT_CMD, "STRING");
+    callV(OFF::ADD_TEXT_COMP, str);
+    callV(OFF::END_TEXT_CMD, x, y);
+}
+
+static void camTick(uint64_t ped) {
+    if (!ped) return;
+
+    // ─── Toggle menu بـ X + O ───
+    static bool comboPrev = false;
+    bool cross  = callR<bool>(OFF::IS_DISABLED_CTRL_PRESSED, 2, 201);
+    bool circle = callR<bool>(OFF::IS_DISABLED_CTRL_PRESSED, 2, 202);
+    bool combo = cross && circle;
+    if (combo && !comboPrev) g_menuOpen = !g_menuOpen;
+    comboPrev = combo;
+
+    // ─── Create cam إذا لسا ما انخلق ───
+    if (g_cam < 0) {
+        Vec3 gpos = callVec3(OFF::GET_GAMEPLAY_CAM_COORD);
+        Vec3 grot = callVec3(OFF::GET_GAMEPLAY_CAM_ROT, 2);
+        g_camPos = gpos;
+        g_camPitch = grot.x;
+        g_camYaw = grot.z;
+
+        g_cam = callR<int>(OFF::CREATE_CAM, "DEFAULT_SCRIPTED_CAMERA", true);
+        if (g_cam >= 0) {
+            callV(OFF::SET_CAM_COORD, g_cam, g_camPos.x, g_camPos.y, g_camPos.z);
+            callV(OFF::SET_CAM_ROT, g_cam, g_camPitch, 0.0f, g_camYaw, 2);
+            callV(OFF::SET_CAM_FOV, g_cam, 60.0f);
+            callV(OFF::SET_CAM_ACTIVE, g_cam, true);
+            callV(OFF::RENDER_SCRIPT_CAMS, true, false, 3000, true, false, false);
+        }
+    }
+
+    // ─── Update Free Cam ───
+    if (g_cam >= 0 && g_menuOpen) {
+        float lx = callR<float>(OFF::GET_DISABLED_CTRL_NORMAL, 0, 30);
+        float ly = callR<float>(OFF::GET_DISABLED_CTRL_NORMAL, 0, 31);
+        float rx = callR<float>(OFF::GET_DISABLED_CTRL_NORMAL, 0, 1);
+        float ry = callR<float>(OFF::GET_DISABLED_CTRL_NORMAL, 0, 2);
+
+        // Deadzone
+        if (fabsf(lx) < 0.15f) lx = 0.0f;
+        if (fabsf(ly) < 0.15f) ly = 0.0f;
+        if (fabsf(rx) < 0.15f) rx = 0.0f;
+        if (fabsf(ry) < 0.15f) ry = 0.0f;
+
+        g_camYaw   -= rx * 2.5f;
+        g_camPitch += ry * 2.0f;
+        if (g_camPitch >  89.0f) g_camPitch =  89.0f;
+        if (g_camPitch < -89.0f) g_camPitch = -89.0f;
+
+        float radYaw   = g_camYaw   * 0.017453293f;
+        float radPitch = g_camPitch * 0.017453293f;
+
+        float fx = -sinf(radYaw) * cosf(radPitch);
+        float fy =  cosf(radYaw) * cosf(radPitch);
+        float fz =  sinf(radPitch);
+
+        float rxDir = -sinf(radYaw + 1.5707963f);
+        float ryDir =  cosf(radYaw + 1.5707963f);
+
+        float speed = 0.6f;
+        g_camPos.x += (fx * (-ly) + rxDir * lx) * speed;
+        g_camPos.y += (fy * (-ly) + ryDir * lx) * speed;
+        g_camPos.z += (fz * (-ly)) * speed;
+
+        callV(OFF::SET_CAM_COORD, g_cam, g_camPos.x, g_camPos.y, g_camPos.z);
+        callV(OFF::SET_CAM_ROT, g_cam, g_camPitch, 0.0f, g_camYaw, 2);
+    }
+
+    // ─── Draw Menu ───
+    if (g_menuOpen) {
+        drawRect(0.5f, 0.5f, 0.28f, 0.16f, 0, 0, 0, 220);      // خلفية سوداء
+        drawRect(0.5f, 0.42f, 0.28f, 0.03f, 0, 120, 255, 255);  // هيدر أزرق
+        drawText("DARK ZONE CAM", 0.5f, 0.42f, 0.65f, 255, 255, 255);
+        drawText("FREE CAM ACTIVE", 0.5f, 0.50f, 0.45f, 100, 255, 150);
+        drawText("L=Move  R=Look", 0.5f, 0.55f, 0.40f, 200, 200, 200);
+    }
+}
+
+// ═══════════════════════════════════════════════════
+//   Hook on PLAYER_PED_ID
+// ═══════════════════════════════════════════════════
+
+extern "C" ALIGN16 uint64_t hook_PLAYER_PED_ID() {
+    if (!g_base) return 0;
+
+    // 1. شغّل camTick مع ped حقيقي
+    int pid = callR<int>(OFF::PLAYER_ID);
+    uint64_t ped = callR<uint64_t>(OFF::GET_PLAYER_PED, pid);
+    camTick(ped);
+
+    // 2. رجّع ped
+    return ped;
+}
+
+// ═══════════════════════════════════════════════════
+//   Install 5-byte JMP
+// ═══════════════════════════════════════════════════
+
+static void installJmp(uint64_t addr, uint64_t target) {
+    uint64_t page = addr & ~0xFFFULL;
+    mprotect((void*)page, 0x2000, 7); // PROT_READ|WRITE|EXEC
+
+    uint8_t* p = (uint8_t*)addr;
+    int32_t rel = (int32_t)(target - (addr + 5));
+    p[0] = 0xE9;
+    *(int32_t*)(p + 1) = rel;
+}
+
+// ═══════════════════════════════════════════════════
+//   module_start / stop
+// ═══════════════════════════════════════════════════
 
 extern "C" ALIGN16 int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
 
-    notify("v5 start");
-    logFmt("");
-    logFmt("=== module_start v5 ===");
-    logFmt("using fopen(w) + buffered write");
+    notify("v6 start");
 
-    scanModules();
+    uint64_t base = findEbootBase();
+    char msg[128];
 
-    flushLog();
-
-    char summ[128];
-    if (g_eboot_hint[0]) {
-        snprintf(summ, sizeof(summ), "hint: %.50s", g_eboot_hint);
-    } else {
-        snprintf(summ, sizeof(summ), "check /data/darkzone.log");
+    if (!base) {
+        notify("v6: eboot base NOT found");
+        return 0;
     }
-    notify(summ);
 
+    g_base = base;
+    snprintf(msg, sizeof(msg), "v6 base=0x%lx", base);
+    notify(msg);
+
+    // Install hook على PLAYER_PED_ID
+    installJmp(g_base + OFF::PLAYER_PED_ID, (uint64_t)hook_PLAYER_PED_ID);
+
+    notify("v6 hook installed");
     return 0;
 }
 
@@ -250,7 +432,7 @@ CXXFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++1
 LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib -L$(SDK_LIBS) $(SDK_LIBS)/crtprx.o \
            $(TOOLCHAIN)/lib/libc++.a $(TOOLCHAIN)/lib/libc++abi.a \
-           -lc -lkernel -lSceLibcInternal -lScePad
+           -lc -lkernel -lSceLibcInternal -lScePad -lm
 all: $(OUT_PRX)
 $(OBJ_DIR)/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -282,7 +464,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", ""):
             self.send_response(200); self.send_header("Content-Type","text/html"); self.end_headers()
-            self.wfile.write(b"<h1>DARK ZONE v5</h1><a href='/dl'>Download</a>")
+            self.wfile.write(b"<h1>DARK ZONE v6</h1><a href='/dl'>Download</a>")
         elif self.path == "/dl":
             if not os.path.isfile(ZIP): self.send_response(404); self.end_headers(); return
             self.send_response(200); self.send_header("Content-Type","application/zip")
