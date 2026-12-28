@@ -69,13 +69,42 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 ''')
 
 (SRC / "main.cpp").write_text(r'''#include <stdint.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
-#include <fcntl.h>
-#include <unistd.h>
 #include <orbis/libkernel.h>
 
 #define ALIGN16 __attribute__((force_align_arg_pointer))
+
+static char g_log[32768];
+static size_t g_loglen = 0;
+
+static void logMsg(const char* msg) {
+    size_t len = strlen(msg);
+    if (g_loglen + len + 2 < sizeof(g_log)) {
+        memcpy(g_log + g_loglen, msg, len);
+        g_loglen += len;
+        g_log[g_loglen++] = '\n';
+        g_log[g_loglen] = 0;
+    }
+}
+
+static void logFmt(const char* fmt, ...) {
+    char buf[256];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, a);
+    va_end(a);
+    logMsg(buf);
+}
+
+static void flushLog() {
+    FILE* f = fopen("/data/darkzone.log", "w");
+    if (f) {
+        fwrite(g_log, 1, g_loglen, f);
+        fclose(f);
+    }
+}
 
 static void notify(const char* msg) {
     OrbisNotificationRequest req;
@@ -84,38 +113,115 @@ static void notify(const char* msg) {
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
-// Returns: 1=write+verify OK, -1=fopen write FAILED, -2=read back FAILED, -3=content mismatch
-static int testPath(const char* path) {
-    FILE* f = fopen(path, "w");
-    if (!f) return -1;
-    int w = fprintf(f, "TEST_CONTENT_OK\n");
-    fflush(f);
-    fclose(f);
-    if (w <= 0) return -1;
+static char g_eboot_hint[64] = {0};
 
-    FILE* fr = fopen(path, "r");
-    if (!fr) return -2;
-    char buf[64] = {0};
-    if (!fgets(buf, sizeof(buf) - 1, fr)) {
-        fclose(fr);
-        return -2;
+static void scanModules() {
+    logFmt("=== scanModules ===");
+    logFmt("sizeof(KernelModule)=%zu sizeof(ModuleInfo)=%zu",
+           sizeof(OrbisKernelModule), sizeof(OrbisKernelModuleInfo));
+
+    OrbisKernelModule handles[256];
+    memset(handles, 0, sizeof(handles));
+    size_t count = 0;
+
+    int32_t r = sceKernelGetModuleList(handles, 256, &count);
+    logFmt("GetModuleList ret=%d count=%zu", r, count);
+
+    if (r < 0 || count == 0 || count > 256) {
+        logFmt("BAD - abort");
+        return;
     }
-    fclose(fr);
-    return strstr(buf, "TEST_CONTENT_OK") ? 1 : -3;
+
+    int ok_count = 0, fail_count = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        logFmt("--- [%zu] handle=0x%08x ---", i, (uint32_t)handles[i]);
+
+        OrbisKernelModuleInfo info;
+        memset(&info, 0, sizeof(info));
+        int32_t gr1 = sceKernelGetModuleInfo(handles[i], &info);
+        logFmt("  gi_nosize=%d", gr1);
+
+        if (gr1 < 0) {
+            memset(&info, 0, sizeof(info));
+            *(size_t*)&info = sizeof(info);
+            int32_t gr2 = sceKernelGetModuleInfo(handles[i], &info);
+            logFmt("  gi_size=%d", gr2);
+            if (gr2 >= 0) gr1 = gr2;
+        }
+
+        if (gr1 >= 0) ok_count++; else fail_count++;
+
+        const uint8_t* raw = (const uint8_t*)&info;
+        size_t sz = sizeof(info);
+
+        size_t off = 0;
+        while (off < sz) {
+            if (raw[off] >= 0x20 && raw[off] <= 0x7e) {
+                size_t start = off;
+                while (off < sz && raw[off] >= 0x20 && raw[off] <= 0x7e) off++;
+                size_t len = off - start;
+                if (len >= 5) {
+                    char sbuf[128];
+                    size_t cl = len < 100 ? len : 100;
+                    memcpy(sbuf, raw + start, cl);
+                    sbuf[cl] = 0;
+                    logFmt("  str@%04zx len=%zu \"%s\"", start, len, sbuf);
+
+                    if (!g_eboot_hint[0]) {
+                        if (strstr(sbuf, "eboot") || strstr(sbuf, "GTA5")) {
+                            strncpy(g_eboot_hint, sbuf, 63);
+                        }
+                    }
+                }
+            } else off++;
+        }
+
+        for (size_t i2 = 0; i2 < 128 && i2 < sz; i2 += 16) {
+            char hx[80] = {0};
+            for (size_t j = 0; j < 16 && (i2+j) < sz; j++) {
+                char h[4];
+                snprintf(h, sizeof(h), "%02x ", raw[i2+j]);
+                strncat(hx, h, sizeof(hx) - strlen(hx) - 1);
+            }
+            logFmt("  %04zx: %s", i2, hx);
+        }
+
+        for (size_t o = 0; o + 8 <= sz && o < 128; o += 8) {
+            uint64_t v = *(uint64_t*)(raw + o);
+            if (v >= 0x10000 && v < 0x100000000) {
+                logFmt("  cand@%02zx: 0x%016lx", o, v);
+            }
+        }
+    }
+
+    logFmt("=== scanModules END ===");
+    logFmt("summary: ok=%d fail=%d", ok_count, fail_count);
+
+    char sm[64];
+    snprintf(sm, sizeof(sm), "gi ok=%d fail=%d", ok_count, fail_count);
+    notify(sm);
 }
 
 extern "C" ALIGN16 int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
 
-    notify("v4 log test start");
+    notify("v5 start");
+    logFmt("");
+    logFmt("=== module_start v5 ===");
+    logFmt("using fopen(w) + buffered write");
 
-    int r1 = testPath("/data/dz_rt.log");
-    int r2 = testPath("/data/GoldHEN/plugins/dz_rt.log");
-    int r3 = testPath("/tmp/dz_rt.log");
+    scanModules();
 
-    char msg[192];
-    snprintf(msg, sizeof(msg), "v4: data=%d GH=%d tmp=%d", r1, r2, r3);
-    notify(msg);
+    flushLog();
+
+    char summ[128];
+    if (g_eboot_hint[0]) {
+        snprintf(summ, sizeof(summ), "hint: %.50s", g_eboot_hint);
+    } else {
+        snprintf(summ, sizeof(summ), "check /data/darkzone.log");
+    }
+    notify(summ);
 
     return 0;
 }
@@ -176,7 +282,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", ""):
             self.send_response(200); self.send_header("Content-Type","text/html"); self.end_headers()
-            self.wfile.write(b"<h1>DARK ZONE</h1><a href='/dl'>Download</a>")
+            self.wfile.write(b"<h1>DARK ZONE v5</h1><a href='/dl'>Download</a>")
         elif self.path == "/dl":
             if not os.path.isfile(ZIP): self.send_response(404); self.end_headers(); return
             self.send_response(200); self.send_header("Content-Type","application/zip")
