@@ -68,15 +68,20 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 #endif
 ''')
 
-# main.cpp — فارغ تماماً، فقط نقاط الدخول مع محاذاة المكدس الإجبارية
 (SRC / "main.cpp").write_text(r'''#include <stdint.h>
+#include <string.h>
+#include <orbis/libkernel.h>
 
-// إجبار محاذاة المكدس لـ 16 بايت لمنع GPF
 #define ALIGN16 __attribute__((force_align_arg_pointer))
 
 extern "C" ALIGN16 int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
-    // لا تفعل شيئاً. أبداً.
+
+    OrbisNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    strncpy(req.message, "DARK ZONE Loaded", sizeof(req.message) - 1);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+
     return 0;
 }
 
@@ -97,7 +102,7 @@ SDK_LIBS := /opt/sdk_libs
 SRCS := src/main.cpp
 OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(SRCS))
 CXXFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -std=c++17 \
-            -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -mstackrealign \
             -isysroot $(TOOLCHAIN) \
             -I$(TOOLCHAIN)/include -I$(TOOLCHAIN)/include/c++/v1 \
             -I/opt/GoldHEN_SDK/include -Isrc -include src/compat.h
