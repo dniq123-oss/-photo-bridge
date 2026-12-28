@@ -73,12 +73,10 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 #include <stdio.h>
 #include <orbis/libkernel.h>
 
-// ─── notification — نستخدم OrbisNotificationRequest الرسمي من SDK ───
 static void notify(const char* msg) {
     OrbisNotificationRequest req;
     memset(&req, 0, sizeof(req));
     strncpy(req.message, msg, sizeof(req.message) - 1);
-    req.messageLength = (int32_t)strlen(req.message);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
@@ -87,7 +85,6 @@ static void logMsg(const char* msg) {
     if (f) { fprintf(f, "%s\n", msg); fclose(f); }
 }
 
-// ─── main logic ───
 static void diagnoseModules() {
     logMsg("=== diagnoseModules ===");
     
@@ -119,7 +116,6 @@ static void diagnoseModules() {
             continue;
         }
         
-        // Scan raw bytes for "eboot" or "GTA"
         const uint8_t* raw = (const uint8_t*)&info;
         int eboot_offset = -1;
         for (size_t off = 0; off < sizeof(info) - 5; off++) {
@@ -144,7 +140,6 @@ static void diagnoseModules() {
                      (uint32_t)handles[i], name);
             logMsg(buf);
             
-            // Dump full struct as hex (first 512 bytes)
             logMsg("--- module info (first 512 bytes) ---");
             for (size_t i2 = 0; i2 < sizeof(info) && i2 < 512; i2 += 16) {
                 char hexline[128] = {0};
@@ -157,7 +152,6 @@ static void diagnoseModules() {
                 logMsg(buf);
             }
             
-            // Dump candidate pointers
             logMsg("--- candidate 8-byte values ---");
             for (size_t off = 0; off + 8 <= sizeof(info) && off < 256; off += 8) {
                 uint64_t val = *(uint64_t*)(raw + off);
