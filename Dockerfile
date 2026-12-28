@@ -71,6 +71,8 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 (SRC / "main.cpp").write_text(r'''#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <orbis/libkernel.h>
 
 #define ALIGN16 __attribute__((force_align_arg_pointer))
@@ -82,101 +84,44 @@ static void notify(const char* msg) {
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
-static void logMsg(const char* msg) {
-    FILE* f = fopen("/data/darkzone.log", "a");
-    if (f) {
-        fprintf(f, "%s\n", msg);
-        fclose(f);
+// Returns: 1=write+verify OK, -1=fopen write FAILED, -2=read back FAILED, -3=content mismatch
+static int testPath(const char* path) {
+    FILE* f = fopen(path, "w");
+    if (!f) return -1;
+    int w = fprintf(f, "TEST_CONTENT_OK\n");
+    fflush(f);
+    fclose(f);
+    if (w <= 0) return -1;
+
+    FILE* fr = fopen(path, "r");
+    if (!fr) return -2;
+    char buf[64] = {0};
+    if (!fgets(buf, sizeof(buf) - 1, fr)) {
+        fclose(fr);
+        return -2;
     }
-}
-
-static void diagnoseModules() {
-    logMsg("=== diagnoseModules ===");
-
-    OrbisKernelModule handles[256];
-    memset(handles, 0, sizeof(handles));
-    size_t actual_count = 0;
-
-    int32_t ret = sceKernelGetModuleList(handles, 256, &actual_count);
-
-    char buf[256];
-    snprintf(buf, sizeof(buf), "GetModuleList: ret=%d count=%zu", ret, actual_count);
-    logMsg(buf);
-
-    if (ret < 0 || actual_count == 0 || actual_count > 256) {
-        logMsg("bad module list - abort");
-        return;
-    }
-
-    for (size_t i = 0; i < actual_count; i++) {
-        OrbisKernelModuleInfo info;
-        memset(&info, 0, sizeof(info));
-
-        int32_t r = sceKernelGetModuleInfo(handles[i], &info);
-        if (r < 0) continue;
-
-        const uint8_t* raw = (const uint8_t*)&info;
-        int name_off = -1;
-        for (size_t off = 0; off < sizeof(info) - 5; off++) {
-            if (memcmp(raw + off, "eboot", 5) == 0) { name_off = (int)off; break; }
-        }
-        if (name_off < 0) {
-            for (size_t off = 0; off < sizeof(info) - 4; off++) {
-                if (memcmp(raw + off, "GTA", 3) == 0) { name_off = (int)off; break; }
-            }
-        }
-
-        if (name_off >= 0) {
-            char* name = (char*)raw + name_off;
-            snprintf(buf, sizeof(buf), "FOUND handle=0x%08x name=%.64s",
-                     (uint32_t)handles[i], name);
-            logMsg(buf);
-
-            logMsg("--- module info hex (first 256 bytes) ---");
-            for (size_t i2 = 0; i2 < 256 && i2 < sizeof(info); i2 += 16) {
-                char hexline[96] = {0};
-                for (size_t j = 0; j < 16 && (i2+j) < sizeof(info); j++) {
-                    char hex[4];
-                    snprintf(hex, sizeof(hex), "%02x ", raw[i2+j]);
-                    strncat(hexline, hex, sizeof(hexline) - strlen(hexline) - 1);
-                }
-                snprintf(buf, sizeof(buf), "off %04zx: %s", i2, hexline);
-                logMsg(buf);
-            }
-
-            logMsg("--- candidate 8-byte pointers ---");
-            for (size_t off = 0; off + 8 <= sizeof(info) && off < 256; off += 8) {
-                uint64_t val = *(uint64_t*)(raw + off);
-                if (val >= 0x400000 && val < 0x100000000) {
-                    snprintf(buf, sizeof(buf), "off %02zx: 0x%016llx", off,
-                             (unsigned long long)val);
-                    logMsg(buf);
-                }
-            }
-
-            notify("eboot found - see log");
-            return;
-        }
-    }
-    logMsg("no eboot found");
-    notify("no eboot found");
+    fclose(fr);
+    return strstr(buf, "TEST_CONTENT_OK") ? 1 : -3;
 }
 
 extern "C" ALIGN16 int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
 
-    logMsg("=== module_start ===");
-    notify("DARK ZONE Loaded v2");
+    notify("v4 log test start");
 
-    diagnoseModules();
+    int r1 = testPath("/data/dz_rt.log");
+    int r2 = testPath("/data/GoldHEN/plugins/dz_rt.log");
+    int r3 = testPath("/tmp/dz_rt.log");
 
-    logMsg("=== module_start end ===");
+    char msg[192];
+    snprintf(msg, sizeof(msg), "v4: data=%d GH=%d tmp=%d", r1, r2, r3);
+    notify(msg);
+
     return 0;
 }
 
 extern "C" ALIGN16 int module_stop(size_t args, const void* argp) {
     (void)args; (void)argp;
-    logMsg("=== module_stop ===");
     return 0;
 }
 ''')
