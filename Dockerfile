@@ -68,124 +68,20 @@ static inline int isblank_l (int c, locale_t l) { (void)l; return (c==' '||c=='\
 #endif
 ''')
 
+# main.cpp — فارغ تماماً، فقط نقاط الدخول مع محاذاة المكدس الإجبارية
 (SRC / "main.cpp").write_text(r'''#include <stdint.h>
-#include <string.h>
-#include <stdio.h>
-#include <orbis/libkernel.h>
 
-static void notify(const char* msg) {
-    OrbisNotificationRequest req;
-    memset(&req, 0, sizeof(req));
-    strncpy(req.message, msg, sizeof(req.message) - 1);
-    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-}
+// إجبار محاذاة المكدس لـ 16 بايت لمنع GPF
+#define ALIGN16 __attribute__((force_align_arg_pointer))
 
-static void logMsg(const char* msg) {
-    FILE* f = fopen("/data/darkzone.log", "a");
-    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
-}
-
-static void diagnoseModules() {
-    logMsg("=== diagnoseModules ===");
-    
-    OrbisKernelModule handles[256];
-    memset(handles, 0, sizeof(handles));
-    size_t actual_count = 0;
-    
-    int32_t ret = sceKernelGetModuleList(handles, 256, &actual_count);
-    
-    char buf[256];
-    snprintf(buf, sizeof(buf), "sceKernelGetModuleList: ret=%d count=%zu", ret, actual_count);
-    logMsg(buf);
-    
-    if (ret < 0 || actual_count == 0 || actual_count > 256) {
-        logMsg("can't continue - bad module list");
-        return;
-    }
-    
-    for (size_t i = 0; i < actual_count; i++) {
-        OrbisKernelModuleInfo info;
-        memset(&info, 0, sizeof(info));
-        
-        int32_t r = sceKernelGetModuleInfo(handles[i], &info);
-        
-        if (r < 0) {
-            snprintf(buf, sizeof(buf), "handle 0x%08x: getInfo ret=%d", 
-                     (uint32_t)handles[i], r);
-            logMsg(buf);
-            continue;
-        }
-        
-        const uint8_t* raw = (const uint8_t*)&info;
-        int eboot_offset = -1;
-        for (size_t off = 0; off < sizeof(info) - 5; off++) {
-            if (memcmp(raw + off, "eboot", 5) == 0) {
-                eboot_offset = (int)off;
-                break;
-            }
-        }
-        
-        int gta_offset = -1;
-        for (size_t off = 0; off < sizeof(info) - 4; off++) {
-            if (memcmp(raw + off, "GTA", 3) == 0) {
-                gta_offset = (int)off;
-                break;
-            }
-        }
-        
-        if (eboot_offset >= 0 || gta_offset >= 0) {
-            char* name = (char*)raw + (eboot_offset >= 0 ? eboot_offset : gta_offset);
-            snprintf(buf, sizeof(buf), 
-                     "*** FOUND: handle=0x%08x, name=%.64s", 
-                     (uint32_t)handles[i], name);
-            logMsg(buf);
-            
-            logMsg("--- module info (first 512 bytes) ---");
-            for (size_t i2 = 0; i2 < sizeof(info) && i2 < 512; i2 += 16) {
-                char hexline[128] = {0};
-                for (size_t j = 0; j < 16 && (i2+j) < sizeof(info); j++) {
-                    char hex[4];
-                    snprintf(hex, sizeof(hex), "%02x ", raw[i2+j]);
-                    strncat(hexline, hex, sizeof(hexline) - strlen(hexline) - 1);
-                }
-                snprintf(buf, sizeof(buf), "off %04zx: %s", i2, hexline);
-                logMsg(buf);
-            }
-            
-            logMsg("--- candidate 8-byte values ---");
-            for (size_t off = 0; off + 8 <= sizeof(info) && off < 256; off += 8) {
-                uint64_t val = *(uint64_t*)(raw + off);
-                if (val != 0 && val >= 0x400000 && val < 0x100000000) {
-                    snprintf(buf, sizeof(buf), "off %02zx: 0x%016llx", off, 
-                             (unsigned long long)val);
-                    logMsg(buf);
-                }
-            }
-            
-            notify("eboot found - see log");
-            return;
-        }
-    }
-    
-    logMsg("no eboot module found");
-    notify("no eboot in module list");
-}
-
-extern "C" int module_start(size_t args, const void* argp) {
+extern "C" ALIGN16 int module_start(size_t args, const void* argp) {
     (void)args; (void)argp;
-    
-    logMsg("=== module_start ===");
-    notify("DARK ZONE Loaded");
-    
-    diagnoseModules();
-    
-    logMsg("=== module_start end ===");
+    // لا تفعل شيئاً. أبداً.
     return 0;
 }
 
-extern "C" int module_stop(size_t args, const void* argp) {
+extern "C" ALIGN16 int module_stop(size_t args, const void* argp) {
     (void)args; (void)argp;
-    logMsg("=== module_stop ===");
     return 0;
 }
 ''')
